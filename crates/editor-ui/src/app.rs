@@ -2851,6 +2851,7 @@ impl App {
             CommandAction::OpenFolder => self.open_folder_dialog(),
             CommandAction::Save => self.save_active(),
             CommandAction::SaveAs => self.save_as_active(),
+            CommandAction::SaveAll => self.save_all_tabs(),
             CommandAction::SelectLanguage => self.open_language_picker(),
             CommandAction::SelectTheme => self.open_theme_picker(),
             CommandAction::CloseTab => {
@@ -4275,6 +4276,10 @@ impl App {
         };
         let listing = collect_listing(&root, MAX_SIDEBAR_LISTING);
         self.sidebar_entries = build_sidebar_entries(&root, &listing, MAX_SIDEBAR_ENTRIES);
+        // Fresh trees start with every folder collapsed.
+        let entries = std::mem::take(&mut self.sidebar_entries);
+        self.sidebar.collapse_all(&entries);
+        self.sidebar_entries = entries;
     }
 
     /// Toggles the vertical split (`Cmd+Alt+Backslash` / palette).
@@ -4622,6 +4627,41 @@ impl App {
     /// outcome; the status notice is posted here as in
     /// [`Self::save_inner`]. Direct tab edits are used instead of
     /// `edit_active` so a non-active tab can be saved in place.
+    /// Saves every dirty tab in order. Pathed tabs write
+    /// directly; untitled tabs prompt for a path (cancelling
+    /// one stops the sweep). The final notice summarises.
+    fn save_all_tabs(&mut self) {
+        let dirty: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.editor.is_dirty())
+            .map(|(idx, _)| idx)
+            .collect();
+        if dirty.is_empty() {
+            self.notice = Some("Nothing to save".to_string());
+            self.needs_redraw = true;
+            return;
+        }
+        let mut saved = 0usize;
+        let mut failed = 0usize;
+        for idx in dirty {
+            match self.save_tab_idx(idx, false) {
+                SaveOutcome::Saved(_) => saved += 1,
+                SaveOutcome::Cancelled => break,
+                SaveOutcome::Failed(_, _) => failed += 1,
+            }
+        }
+        self.notice = Some(if failed == 0 && saved == 1 {
+            "Saved 1 file".to_string()
+        } else if failed == 0 {
+            format!("Saved {saved} files")
+        } else {
+            format!("Saved {saved} file(s), {failed} failed")
+        });
+        self.needs_redraw = true;
+    }
+
     fn save_tab_idx(&mut self, idx: usize, force_dialog: bool) -> SaveOutcome {
         let current_path = self.tabs[idx].path.clone();
         let path = if force_dialog || current_path.is_none() {

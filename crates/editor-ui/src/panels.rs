@@ -411,6 +411,17 @@ impl SidebarState {
         self.collapsed.contains(path)
     }
 
+    /// Collapses every directory in `entries` (the default
+    /// tree state when a workspace is first built; the user
+    /// expands folders from there by clicking them).
+    pub fn collapse_all(&mut self, entries: &[SidebarEntry]) {
+        self.collapsed = entries
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| e.path.clone())
+            .collect();
+    }
+
     /// Whether `entry` is hidden because a proper ancestor
     /// directory is collapsed (a collapsed dir itself stays
     /// visible).
@@ -836,6 +847,45 @@ mod tests {
 
         state.toggle_collapsed(&root.join("src"));
         assert_eq!(state.visible_count(&entries), entries.len());
+    }
+
+    #[test]
+    fn sidebar_collapse_all_collapses_every_directory_only() {
+        let root = temp_root("collapse-all");
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("top.txt"), "t").unwrap();
+        let listing = collect_listing(&root, 1000);
+        let entries = build_sidebar_entries(&root, &listing, MAX_SIDEBAR_ENTRIES);
+        let mut state = SidebarState::new();
+        state.collapse_all(&entries);
+        // Every directory collapsed, no file marked.
+        for entry in &entries {
+            if entry.is_dir {
+                assert!(state.is_collapsed(&entry.path), "{}", entry.path.display());
+            } else {
+                assert!(!state.is_collapsed(&entry.path), "{}", entry.path.display());
+            }
+        }
+        // Only top-level rows stay visible.
+        let visible: Vec<&str> = entries
+            .iter()
+            .filter(|e| !state.is_hidden(e))
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(visible, vec!["empty", "src", "top.txt"]);
+        // Expanding one folder reveals its direct children.
+        state.toggle_collapsed(&root.join("src"));
+        let visible: Vec<&str> = entries
+            .iter()
+            .filter(|e| !state.is_hidden(e))
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            visible,
+            vec!["empty", "src", "nested", "main.rs", "top.txt"]
+        );
     }
 
     // -- Sidebar tree ---------------------------------------------------

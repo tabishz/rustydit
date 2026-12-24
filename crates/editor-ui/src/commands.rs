@@ -24,6 +24,8 @@ pub enum CommandAction {
     /// Save the active tab under a new path, via a save dialog
     /// (`Cmd+Shift+S`).
     SaveAs,
+    /// Save every dirty tab (untitled tabs prompt for a path).
+    SaveAll,
     /// Open the language picker for the active tab.
     SelectLanguage,
     /// Open the theme picker (applies live and persists the
@@ -197,6 +199,11 @@ pub const COMMANDS: &[Command] = &[
         id: "editor.save_as",
         name: "Save As...",
         action: CommandAction::SaveAs,
+    },
+    Command {
+        id: "editor.save_all",
+        name: "Save All",
+        action: CommandAction::SaveAll,
     },
     Command {
         id: "editor.select_language",
