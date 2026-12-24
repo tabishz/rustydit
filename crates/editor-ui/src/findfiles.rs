@@ -498,6 +498,9 @@ pub enum FindFilesClick {
     ToggleWholeWord,
     ToggleRegex,
     ReplaceAllButton,
+    /// The "Folder…" button: search an arbitrary folder
+    /// instead of the workspace root.
+    ChooseFolder,
 }
 
 /// What the panel did with a key/click; App executes the search,
@@ -518,6 +521,8 @@ pub enum FindFilesAction {
     JumpSelected,
     /// `Cmd+Enter` / Replace All button: replace in result files.
     ReplaceAll,
+    /// Folder button: App opens a folder picker and re-searches.
+    ChooseFolder,
     /// ArrowUp/Down moved the result selection: redraw only.
     SelectionMoved,
     /// Esc (or `Cmd+Shift+F` again): panel closed.
@@ -556,6 +561,9 @@ pub struct FindFilesState {
     selected: Option<usize>,
     searching: bool,
     message: Option<String>,
+    /// Explicit search folder; `None` searches the workspace
+    /// root (App supplies it).
+    folder: Option<PathBuf>,
 }
 
 impl Default for FindFilesState {
@@ -581,12 +589,23 @@ impl FindFilesState {
             selected: None,
             searching: false,
             message: None,
+            folder: None,
         }
     }
 
     /// Whether the panel is currently shown.
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// The explicit search folder, if one was chosen.
+    pub fn folder(&self) -> Option<&Path> {
+        self.folder.as_deref()
+    }
+
+    /// Sets (or clears, with `None`) the explicit search folder.
+    pub fn set_folder(&mut self, folder: Option<PathBuf>) {
+        self.folder = folder;
     }
 
     /// The field with keyboard focus.
@@ -851,6 +870,7 @@ impl FindFilesState {
                 FindFilesAction::Toggled
             }
             FindFilesClick::ReplaceAllButton => FindFilesAction::ReplaceAll,
+            FindFilesClick::ChooseFolder => FindFilesAction::ChooseFolder,
         }
     }
 

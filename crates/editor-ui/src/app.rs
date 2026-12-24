@@ -50,9 +50,9 @@ use crate::overlay::{
 };
 use crate::panels::{
     MAX_SIDEBAR_ENTRIES, MINIMAP_MAX_ROW_H, MINIMAP_MIN_ROW_H, MINIMAP_W_LOGICAL, NO_FOLDER_TEXT,
-    SIDEBAR_W_LOGICAL, SidebarEntry, SidebarState, SplitPanes, build_sidebar_entries,
-    collect_listing, line_at_minimap_y, line_char_lens, minimap_bars, minimap_visible,
-    other_tab_choice, remap_after_close, scroll_to_center_line, viewport_indicator,
+    Pane, SIDEBAR_W_LOGICAL, SidebarEntry, SidebarState, build_sidebar_entries, collect_listing,
+    is_split_toggle_chord, line_at_minimap_y, line_char_lens, minimap_bars, minimap_visible,
+    other_tab_choice, scroll_to_center_line, viewport_indicator,
 };
 #[cfg(feature = "python")]
 use crate::pybridge::{BridgeState, PythonConsoleState};
@@ -77,6 +77,9 @@ const TEXT_PADDING: f32 = 8.0;
 /// Picker rows rendered at once (the candidate list is capped at
 /// `goto::MAX_RESULTS`; the window follows the selection).
 const PICKER_RENDERED: usize = 12;
+/// Files larger than this open without syntax highlighting
+/// (parse/highlight cost per edit grows with size).
+const LARGE_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// Find-in-Files result rows rendered at once (headers + matches).
 const FIND_FILES_RENDERED: usize = 12;
 /// Fixed Find-in-Files panel rows above the results (find, replace,
@@ -107,6 +110,9 @@ struct Tab {
     /// file's BOM said otherwise or the user picked another in
     /// the status-bar Encoding picker).
     encoding: crate::encoding::Encoding,
+    /// Large file (opened without syntax parsing so edits stay
+    /// responsive; see `LARGE_FILE_BYTES`).
+    large: bool,
     /// Preview tab (VS Code style): shown italic and replaced
     /// by the next sidebar single-click open; promoted to a
     /// permanent tab on a second click, double-click, or edit.
@@ -117,6 +123,40 @@ struct Tab {
     /// spellcheck is off, has no dictionary, or the buffer is
     /// over the size cap).
     spell_misspellings: Vec<Misspelling>,
+    /// Foldable ranges from the last syntax sync (row spans).
+    fold_ranges: Vec<editor_syntax::FoldingRange>,
+    /// Start rows of currently folded ranges.
+    folded: std::collections::BTreeSet<usize>,
+    /// Bumped on every fold/unfold so the display-rows cache
+    /// (keyed by revision + cols + this) invalidates.
+    fold_version: u64,
+    /// Cached display rows: `(revision, cols, fold_version,
+    /// wrap, rows)` from the last build for this tab.
+    rows_cache: RowsCache,
+}
+
+/// Cached display-rows entry: `(revision, cols, fold_version,
+/// wrap, rows)` from the last build for a tab.
+type RowsCache = Option<(u64, usize, u64, bool, std::rc::Rc<Vec<VisualRow>>)>;
+
+/// One visual row of a pane: a slice of one buffer line (the
+/// whole line, or one wrapped segment of it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VisualRow {
+    line: usize,
+    /// First char column (in the line) shown on this row.
+    col_start: usize,
+    /// One past the last char column shown.
+    col_end: usize,
+}
+
+/// Side-by-side compare state: the two files and their
+/// unmatched (changed) line indices per side.
+struct CompareState {
+    left: PathBuf,
+    right: PathBuf,
+    left_changed: std::collections::BTreeSet<usize>,
+    right_changed: std::collections::BTreeSet<usize>,
 }
 
 impl Tab {
@@ -124,9 +164,13 @@ impl Tab {
         let language = path
             .as_deref()
             .map_or(LanguageId::PlainText, LanguageId::from_path);
+        let mut large = false;
         let (text, encoding) = match &path {
             Some(p) => match std::fs::read(p) {
-                Ok(bytes) => crate::encoding::Encoding::decode_auto(&bytes),
+                Ok(bytes) => {
+                    large = bytes.len() > LARGE_FILE_BYTES;
+                    crate::encoding::Encoding::decode_auto(&bytes)
+                }
                 Err(e) => {
                     eprintln!("editor-ui: could not open {}: {e}", p.display());
                     (String::new(), crate::encoding::Encoding::Utf8)
@@ -140,9 +184,14 @@ impl Tab {
             editor: Editor::from_text(&text),
             language,
             encoding,
+            large,
             parsed: None,
             spans: Vec::new(),
             spell_misspellings: Vec::new(),
+            fold_ranges: Vec::new(),
+            folded: std::collections::BTreeSet::new(),
+            fold_version: 0,
+            rows_cache: None,
         }
     }
 
@@ -155,9 +204,13 @@ impl Tab {
             .path
             .as_deref()
             .map_or(LanguageId::PlainText, LanguageId::from_path);
+        let mut large = false;
         let (disk_text, encoding) = match &saved.path {
             Some(p) => match std::fs::read(p) {
-                Ok(bytes) => crate::encoding::Encoding::decode_auto(&bytes),
+                Ok(bytes) => {
+                    large = bytes.len() > LARGE_FILE_BYTES;
+                    crate::encoding::Encoding::decode_auto(&bytes)
+                }
                 Err(_) => (String::new(), crate::encoding::Encoding::Utf8),
             },
             None => (String::new(), crate::encoding::Encoding::Utf8),
@@ -176,9 +229,14 @@ impl Tab {
             editor,
             language,
             encoding,
+            large,
             parsed: None,
             spans: Vec::new(),
             spell_misspellings: Vec::new(),
+            fold_ranges: Vec::new(),
+            folded: std::collections::BTreeSet::new(),
+            fold_version: 0,
+            rows_cache: None,
         }
     }
 
@@ -198,6 +256,13 @@ impl Tab {
     /// (pass the current text, or `""` at tab creation) a full parse
     /// of `new_text` happens instead.
     fn sync_syntax_text(&mut self, engine: &mut SyntaxEngine, new_text: &str, old_text: &str) {
+        if self.large {
+            self.parsed = None;
+            self.spans.clear();
+            self.fold_ranges.clear();
+            self.folded.clear();
+            return;
+        }
         let parsed = match &mut self.parsed {
             Some(doc) if doc.source() == old_text => {
                 let (start, old_end, replacement) = byte_diff(old_text, new_text);
@@ -208,10 +273,25 @@ impl Tab {
                 let doc = engine.parse(self.language, new_text);
                 self.spans = engine.highlight(&doc);
                 self.parsed = Some(doc);
+                self.refresh_fold_ranges(engine);
                 return;
             }
         };
         self.spans = engine.highlight(parsed);
+        self.refresh_fold_ranges(engine);
+    }
+
+    /// Recomputes fold ranges from the parse tree and drops
+    /// folded starts that no longer exist (e.g. after edits).
+    fn refresh_fold_ranges(&mut self, engine: &mut SyntaxEngine) {
+        let ranges = match &self.parsed {
+            Some(doc) => engine.folding_ranges(doc),
+            None => Vec::new(),
+        };
+        self.fold_ranges = ranges;
+        let starts: std::collections::BTreeSet<usize> =
+            self.fold_ranges.iter().map(|r| r.start_row).collect();
+        self.folded.retain(|s| starts.contains(s));
     }
 
     /// Re-syncs syntax to the editor's current text, capturing that
@@ -257,6 +337,7 @@ const MENU_NEW_WINDOW: &str = "menu.new_window";
 const MENU_OPEN_FILE: &str = "menu.open_file";
 const MENU_OPEN_FOLDER: &str = "menu.open_folder";
 const MENU_SAVE_AS: &str = "menu.save_as";
+const MENU_SAVE_ALL: &str = "menu.save_all";
 const MENU_PREFERENCES: &str = "menu.preferences";
 
 /// Maps a native-menu id to the command it dispatches. Clipboard
@@ -270,6 +351,7 @@ fn menu_action_for_id(id: &str) -> Option<CommandAction> {
         MENU_OPEN_FOLDER => CommandAction::OpenFolder,
         MENU_SAVE_AS => CommandAction::SaveAs,
         "menu.save" => CommandAction::Save,
+        MENU_SAVE_ALL => CommandAction::SaveAll,
         "menu.close_tab" => CommandAction::CloseTab,
         "menu.undo" => CommandAction::Undo,
         "menu.redo" => CommandAction::Redo,
@@ -398,6 +480,18 @@ fn save_outcome_notice(outcome: &SaveOutcome) -> String {
 /// physical px. The status text starts at `pad`; the language name
 /// follows `prefix` (e.g. `"Ln 3, Col 5    "`), monospace at
 /// `char_width` per char. Pure so the layout math is unit-tested.
+/// Chip colour for a completion kind label (popup tags).
+fn kind_chip_rgb(kind: &str, theme: &crate::theme::Theme) -> [u8; 3] {
+    match kind {
+        "fn" | "meth" => theme.scope_function,
+        "class" | "struct" | "enum" | "trait" | "iface" | "type" | "mod" => theme.scope_type,
+        "const" => theme.scope_number,
+        "var" => theme.scope_property,
+        "snippet" => theme.accent,
+        _ => theme.gutter_foreground,
+    }
+}
+
 fn status_language_rect(
     pad: f32,
     char_width: f32,
@@ -598,6 +692,9 @@ struct LineInfo {
     display_text: String,
     /// Byte range of spliced preedit text in `display_text`, if any.
     preedit_range: Option<(usize, usize)>,
+    /// First char column of the underlying buffer line shown
+    /// in this visual row (0 unless word-wrapped).
+    col_start: usize,
 }
 
 /// `Renderer` that rasterises each physical glyph through the swash
@@ -856,6 +953,12 @@ struct App {
     syntax_indent: Vec<crate::SyntaxIndentSetting>,
     /// Render whitespace markers over the text.
     show_whitespaces: bool,
+    /// Word wrap for panes (display-rows model). Session-only
+    /// toggle (default off, like Sublime's word_wrap default).
+    word_wrap: bool,
+    /// Fold gutter markers from the last frame:
+    /// `(tab_idx, start_line, x, y, w, h)`.
+    fold_rects: Vec<(usize, usize, f32, f32, f32, f32)>,
     /// Whether the preferences panel (`Cmd+,`) is open.
     prefs_open: bool,
     /// Preferences panel state (focused row + list positions).
@@ -873,11 +976,9 @@ struct App {
     prefs_size_minus_rect: Option<(f32, f32, f32, f32)>,
     prefs_size_plus_rect: Option<(f32, f32, f32, f32)>,
     tabs: Vec<Tab>,
-    active: usize,
     scale: f64,
     size_phys: (u32, u32),
     char_width: f32,
-    scroll_y: f32,
     modifiers: ModifiersState,
     mouse_pos: (f64, f64),
     mouse_down: bool,
@@ -995,14 +1096,22 @@ struct App {
     sidebar_rect: Option<(f32, f32, f32, f32)>,
     /// Vertical split (two distinct tabs); None = single pane.
     /// Invariant while split: `active` is the focused pane's tab.
-    split: Option<SplitPanes>,
+    /// Split grid: rows of panes (the focused pane is
+    /// `pane_focus`). Always at least one pane.
+    panes: Vec<Vec<Pane>>,
+    /// `(row, col)` of the focused pane; `active` mirrors its tab.
+    pane_focus: (usize, usize),
+    next_pane_id: u64,
+    /// Pane rects from the last frame: `(pane_id, x, y, w, h)`.
+    pane_rects: Vec<(u64, f32, f32, f32, f32)>,
+    /// Per-pane line infos for unfocused panes (the focused
+    /// pane's infos live in `line_infos`).
+    infos_by_pane: std::collections::HashMap<u64, Vec<LineInfo>>,
+    /// Active two-file compare (see `CompareState`).
+    compare: Option<CompareState>,
     /// Scroll offset (physical px) of the right pane.
-    right_scroll_y: f32,
     /// Laid-out lines of the left/single and right panes from the
     /// last frame (mouse hit-testing per pane).
-    right_line_infos: Vec<LineInfo>,
-    left_pane_rect: Option<(f32, f32, f32, f32)>,
-    right_pane_rect: Option<(f32, f32, f32, f32)>,
     /// Minimap strip from the last frame (x, y, w, h); None when
     /// hidden (window too narrow).
     minimap_rect: Option<(f32, f32, f32, f32)>,
@@ -1010,6 +1119,9 @@ struct App {
     minimap_sampling: crate::panels::MinimapSampling,
     /// Tab a text drag started in (drag continues in that pane).
     drag_tab: Option<usize>,
+    /// Pane the current text drag started in (drag continuation
+    /// resolves against it, not the focused pane).
+    drag_pane: Option<u64>,
     /// A minimap drag is in progress (mouse held on the strip).
     minimap_drag: bool,
     /// Whether the theme setting is `"auto"` (follows the macOS
@@ -1314,6 +1426,8 @@ impl App {
             detect_indentation: options.detect_indentation,
             syntax_indent: options.syntax_indent.clone(),
             show_whitespaces: options.show_whitespaces,
+            word_wrap: false,
+            fold_rects: Vec::new(),
             prefs_open: false,
             prefs: crate::prefs::PrefsState::new(0, 0),
             prefs_theme_choices: Vec::new(),
@@ -1323,11 +1437,9 @@ impl App {
             prefs_size_minus_rect: None,
             prefs_size_plus_rect: None,
             tabs: Vec::new(),
-            active: 0,
             scale: 1.0,
             size_phys: (0, 0),
             char_width: 0.0,
-            scroll_y: 0.0,
             modifiers: ModifiersState::empty(),
             mouse_pos: (0.0, 0.0),
             mouse_down: false,
@@ -1388,14 +1500,16 @@ impl App {
             sidebar_built: false,
             sidebar_rects: Vec::new(),
             sidebar_rect: None,
-            split: None,
-            right_scroll_y: 0.0,
-            right_line_infos: Vec::new(),
-            left_pane_rect: None,
-            right_pane_rect: None,
+            panes: vec![vec![Pane::new(1, 0)]],
+            pane_focus: (0, 0),
+            next_pane_id: 2,
+            pane_rects: Vec::new(),
+            infos_by_pane: std::collections::HashMap::new(),
+            compare: None,
             minimap_rect: None,
             minimap_sampling: crate::panels::MinimapSampling::default(),
             drag_tab: None,
+            drag_pane: None,
             minimap_drag: false,
             theme_auto,
             theme_name: options.theme.clone(),
@@ -1483,12 +1597,77 @@ impl App {
         metrics.font_size * 0.6
     }
 
+    /// The focused pane (its tab is the active tab).
+    fn focused_pane(&self) -> &Pane {
+        &self.panes[self.pane_focus.0][self.pane_focus.1]
+    }
+
+    fn focused_pane_mut(&mut self) -> &mut Pane {
+        let (r, c) = self.pane_focus;
+        &mut self.panes[r][c]
+    }
+
+    fn focused_pane_id(&self) -> u64 {
+        self.focused_pane().id
+    }
+
+    /// Active tab index: the focused pane's tab.
+    fn active_idx(&self) -> usize {
+        self.focused_pane()
+            .tab
+            .min(self.tabs.len().saturating_sub(1))
+    }
+
+    /// Shows `idx` in the focused pane (switch-tab semantics).
+    fn set_active_tab(&mut self, idx: usize) {
+        self.focused_pane_mut().tab = idx;
+    }
+
+    /// `(row, col)` of a pane id, if present.
+    fn pane_pos_of_id(&self, id: u64) -> Option<(usize, usize)> {
+        self.panes
+            .iter()
+            .enumerate()
+            .find_map(|(r, row)| row.iter().position(|p| p.id == id).map(|c| (r, c)))
+    }
+
+    fn focus_pane_id_raw(&mut self, id: u64) {
+        if let Some(pos) = self.pane_pos_of_id(id) {
+            self.pane_focus = pos;
+        }
+    }
+
+    /// Focuses the first pane showing `tab` (if any).
+    fn focus_pane_showing(&mut self, tab: usize) -> bool {
+        for (r, row) in self.panes.iter().enumerate() {
+            for (c, pane) in row.iter().enumerate() {
+                if pane.tab == tab {
+                    self.pane_focus = (r, c);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Total number of panes in the grid.
+    fn pane_count(&self) -> usize {
+        self.panes.iter().map(|row| row.len()).sum()
+    }
+
+    /// Allocates a fresh pane id.
+    fn alloc_pane_id(&mut self) -> u64 {
+        let id = self.next_pane_id;
+        self.next_pane_id += 1;
+        id
+    }
+
     fn active_tab(&self) -> &Tab {
-        &self.tabs[self.active.min(self.tabs.len() - 1)]
+        &self.tabs[self.active_idx().min(self.tabs.len() - 1)]
     }
 
     fn active_tab_mut(&mut self) -> &mut Tab {
-        let idx = self.active.min(self.tabs.len() - 1);
+        let idx = self.active_idx().min(self.tabs.len() - 1);
         &mut self.tabs[idx]
     }
 
@@ -1558,6 +1737,7 @@ impl App {
                 "Save As...",
                 accel(meta | Modifiers::SHIFT, Code::KeyS),
             ))?;
+            file_sub.append(&item(MENU_SAVE_ALL, "Save All", None))?;
             file_sub.append(&item(
                 "menu.close_tab",
                 "Close Tab",
@@ -1667,14 +1847,21 @@ impl App {
                 caret,
             ));
         }
-        sig.push_str(&format!("#{}|", self.active));
-        match &self.split {
-            Some(split) => sig.push_str(&format!(
-                "{}:{}:{}",
-                split.left, split.right, split.focus_right
-            )),
-            None => sig.push('#'),
-        }
+        sig.push_str(&format!("#{}|", self.active_idx()));
+        sig.push_str(
+            &self
+                .panes
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|pane| pane.tab.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<Vec<_>>()
+                .join("/"),
+        );
+        sig.push_str(&format!("{:?}", self.pane_focus));
         sig
     }
 
@@ -1696,12 +1883,16 @@ impl App {
                     caret: tab.editor.primary_selection().map_or(0, |s| s.head),
                 })
                 .collect(),
-            active_tab: self.active,
-            split: self.split.map(|s| LiveSplit {
-                left: s.left,
-                right: s.right,
-                focus_right: s.focus_right,
-            }),
+            active_tab: self.active_idx(),
+            split: if self.panes.len() == 1 && self.panes[0].len() == 2 {
+                Some(LiveSplit {
+                    left: self.panes[0][0].tab,
+                    right: self.panes[0][1].tab,
+                    focus_right: self.pane_focus == (0, 1),
+                })
+            } else {
+                None
+            },
             saved_at_unix: 0,
             ..LiveSession::default()
         };
@@ -1775,7 +1966,7 @@ impl App {
             None
         };
         if changed {
-            let idx = self.active.min(self.tabs.len() - 1);
+            let idx = self.active_idx().min(self.tabs.len() - 1);
             // Editing a preview tab makes it permanent.
             self.tabs[idx].preview = false;
             let new_text = new_text.as_deref().unwrap_or("");
@@ -1811,11 +2002,14 @@ impl App {
         if changed && self.find_bar.is_open() {
             self.refresh_find_matches();
         }
+        if changed && self.compare.is_some() {
+            self.refresh_compare();
+        }
         if changed && self.picker.is_open() {
             self.refresh_picker();
         }
         if changed && self.spell_enabled {
-            let idx = self.active.min(self.tabs.len().saturating_sub(1));
+            let idx = self.active_idx().min(self.tabs.len().saturating_sub(1));
             self.refresh_spell_tab(idx);
         }
         if changed {
@@ -1843,13 +2037,8 @@ impl App {
 
     /// Recomputes the find bar's live matches for the active tab.
     fn refresh_find_matches(&mut self) {
-        let App {
-            tabs,
-            active,
-            find_bar,
-            ..
-        } = &mut *self;
-        let idx = (*active).min(tabs.len() - 1);
+        let idx = self.active_idx().min(self.tabs.len() - 1);
+        let App { tabs, find_bar, .. } = &mut *self;
         find_bar.refresh_matches(&tabs[idx].editor);
     }
 
@@ -1858,26 +2047,16 @@ impl App {
         if !self.find_bar.is_open() {
             return;
         }
-        let App {
-            tabs,
-            active,
-            find_bar,
-            ..
-        } = &mut *self;
-        let idx = (*active).min(tabs.len() - 1);
+        let idx = self.active_idx().min(self.tabs.len() - 1);
+        let App { tabs, find_bar, .. } = &mut *self;
         find_bar.sync_current_to_selection(&tabs[idx].editor);
     }
 
     /// Enter / Shift+Enter in the bar: select the next/previous match.
     fn goto_match(&mut self, forward: bool) {
         let range = {
-            let App {
-                tabs,
-                active,
-                find_bar,
-                ..
-            } = &mut *self;
-            let idx = (*active).min(tabs.len() - 1);
+            let idx = self.active_idx().min(self.tabs.len() - 1);
+            let App { tabs, find_bar, .. } = &mut *self;
             find_bar.advance(&tabs[idx].editor, forward)
         };
         if let Some(range) = range {
@@ -2026,11 +2205,16 @@ impl App {
             self.needs_redraw = true;
             return;
         }
-        let Some(root) = self.workspace_root.clone() else {
+        let Some(root) = self
+            .find_files
+            .folder()
+            .map(|f| f.to_path_buf())
+            .or_else(|| self.workspace_root.clone())
+        else {
             self.ff_search_rx = None;
             self.find_files.clear_results();
             self.find_files
-                .set_message(Some("No folder open to search".to_string()));
+                .set_message(Some("Choose a folder to search".to_string()));
             self.needs_redraw = true;
             return;
         };
@@ -2057,6 +2241,7 @@ impl App {
                 }
             }
             FindFilesAction::ReplaceAll => self.start_replace_in_files(),
+            FindFilesAction::ChooseFolder => self.choose_find_folder(),
             FindFilesAction::Closed => {
                 self.preedit = None;
                 self.needs_redraw = true;
@@ -2604,7 +2789,7 @@ impl App {
     /// Symbol snapshot of the active tab (editor-syntax), forcing a
     /// sync parse when the tab has no tree yet.
     fn current_symbol_refs(&mut self) -> Vec<SymbolRef> {
-        let idx = self.active.min(self.tabs.len() - 1);
+        let idx = self.active_idx().min(self.tabs.len() - 1);
         if self.tabs[idx].parsed.is_none() {
             let App { tabs, syntax, .. } = &mut *self;
             tabs[idx].sync_syntax(syntax, "");
@@ -2795,6 +2980,42 @@ impl App {
         self.needs_redraw = true;
     }
 
+    /// Accepts a Goto Anything row into the other pane
+    /// (Cmd+click, Tab Multi-Select): files open permanently
+    /// opposite, symbols/lines jump there, focus follows.
+    fn accept_goto_side(&mut self, idx: usize) {
+        let Some(item) = self.picker.items().get(idx).cloned() else {
+            return;
+        };
+        self.picker.close();
+        self.preedit = None;
+        if let PickerItem::Goto(candidate) = item {
+            match candidate.target {
+                GotoTarget::OpenFile(path) => self.open_file_in_other_pane(&path),
+                GotoTarget::SwitchTab(tab_idx) => self.open_tab_in_other_pane(tab_idx),
+                GotoTarget::Symbol { file, byte } => {
+                    self.jump_to_symbol(file, byte, true);
+                }
+                GotoTarget::Line { file, line } => {
+                    if let Some(path) = &file {
+                        let current = self.active_tab().path.clone();
+                        let same = current
+                            .as_deref()
+                            .is_some_and(|cur| Self::paths_same_file(cur, path));
+                        if !same {
+                            let tab_idx = self.ensure_tab(path);
+                            self.open_tab_in_other_pane(tab_idx);
+                            self.focus_pane_showing(tab_idx);
+                        }
+                    }
+                    self.jump_to_line(line);
+                }
+                other => self.execute_goto_target(other),
+            }
+        }
+        self.needs_redraw = true;
+    }
+
     /// Executes a definition/reference picker target with
     /// split-aware routing (see `jump_to_symbol`).
     fn execute_intel_target(&mut self, target: GotoTarget, side_by_side: bool) {
@@ -2855,7 +3076,7 @@ impl App {
             CommandAction::SelectLanguage => self.open_language_picker(),
             CommandAction::SelectTheme => self.open_theme_picker(),
             CommandAction::CloseTab => {
-                let idx = self.active;
+                let idx = self.active_idx();
                 self.close_tab(idx);
             }
             CommandAction::Find => self.open_find_bar(false),
@@ -2897,6 +3118,56 @@ impl App {
             CommandAction::SortAscending => {
                 self.edit_active(|e| e.sort_lines_ascending());
             }
+            CommandAction::Reindent => self.reindent_active(),
+            CommandAction::ToggleFold => {
+                let idx = self.active_idx().min(self.tabs.len() - 1);
+                let caret_line = {
+                    let e = &self.tabs[idx].editor;
+                    let head = e.primary_selection().map_or(0, |s| s.head);
+                    e.buffer().char_to_line(head)
+                };
+                let start = self.tabs[idx]
+                    .fold_ranges
+                    .iter()
+                    .filter(|r| r.start_row <= caret_line && caret_line <= r.end_row)
+                    .min_by_key(|r| r.end_row - r.start_row)
+                    .map(|r| r.start_row);
+                match start {
+                    Some(line) => self.toggle_fold(idx, line),
+                    None => {
+                        self.notice = Some("Nothing to fold here".to_string());
+                        self.needs_redraw = true;
+                    }
+                }
+            }
+            CommandAction::FoldAll => {
+                let idx = self.active_idx().min(self.tabs.len() - 1);
+                let tab = &mut self.tabs[idx];
+                tab.folded = tab.fold_ranges.iter().map(|r| r.start_row).collect();
+                tab.fold_version += 1;
+                self.notice = Some("Folded all".to_string());
+                self.needs_redraw = true;
+            }
+            CommandAction::UnfoldAll => {
+                let idx = self.active_idx().min(self.tabs.len() - 1);
+                let tab = &mut self.tabs[idx];
+                tab.folded.clear();
+                tab.fold_version += 1;
+                self.notice = Some("Unfolded all".to_string());
+                self.needs_redraw = true;
+            }
+            CommandAction::ToggleWordWrap => {
+                self.word_wrap = !self.word_wrap;
+                self.notice = Some(if self.word_wrap {
+                    "Word wrap on".to_string()
+                } else {
+                    "Word wrap off".to_string()
+                });
+                self.needs_redraw = true;
+            }
+            CommandAction::ConvertToLf => self.convert_line_endings_active(false),
+            CommandAction::ConvertToCrlf => self.convert_line_endings_active(true),
+            CommandAction::CompareFiles => self.compare_files_dialog(),
             CommandAction::SortDescending => {
                 self.edit_active(|e| e.sort_lines_descending());
             }
@@ -2941,6 +3212,9 @@ impl App {
             CommandAction::PrettifyJson => self.prettify_json_active(),
             CommandAction::ToggleSidebar => self.toggle_sidebar(),
             CommandAction::ToggleSplit => self.toggle_split(),
+            CommandAction::SplitPaneRight => self.split_focused_pane(false),
+            CommandAction::SplitPaneDown => self.split_focused_pane(true),
+            CommandAction::ClosePane => self.close_focused_pane(),
             CommandAction::InsertSnippet => self.open_snippet_picker(),
             CommandAction::RecordMacro => self.start_macro_recording(),
             CommandAction::StopRecording => self.stop_macro_recording(),
@@ -3281,6 +3555,11 @@ impl App {
         if let Some(idx) = self.find_tab_for_path(path) {
             return idx;
         }
+        if looks_binary_path(path) {
+            self.notice = Some(format!("Binary file — not opened: {}", path.display()));
+            self.needs_redraw = true;
+            return self.active_idx().min(self.tabs.len() - 1);
+        }
         self.tabs.push(Tab::new(Some(path.to_path_buf())));
         let idx = self.tabs.len() - 1;
         let App { tabs, syntax, .. } = &mut *self;
@@ -3306,14 +3585,10 @@ impl App {
         }
         let path = file.expect("non-same-file jump has a path");
         let idx = self.ensure_tab(&path);
-        if side_by_side || self.split.is_some() {
-            let already_focused = self.split.is_some_and(|s| s.is_focused_tab(idx));
-            if !already_focused {
+        if side_by_side || self.pane_count() > 1 {
+            if self.focused_pane().tab != idx {
                 self.open_tab_in_other_pane(idx);
-                if let Some(s) = self.split {
-                    let right = s.right == idx;
-                    self.focus_pane(right);
-                }
+                self.focus_pane_showing(idx);
             }
         } else {
             self.switch_tab(idx);
@@ -3482,7 +3757,7 @@ impl App {
     /// Goto Definition for an explicit word (caret or clicked):
     /// 0 hits = notice, 1 = jump, many = Intel picker.
     fn goto_definition_for_word(&mut self, word: String, side_by_side: bool) {
-        let tab_idx = self.active;
+        let tab_idx = self.active_idx();
         let defs = self.definition_candidates(&word, tab_idx);
         match defs.len() {
             0 => {
@@ -3522,7 +3797,7 @@ impl App {
             self.needs_redraw = true;
             return;
         };
-        if tab_idx != self.active {
+        if tab_idx != self.active_idx() {
             self.switch_tab(tab_idx);
         }
         self.goto_definition_for_word(word, side_by_side);
@@ -3558,7 +3833,7 @@ impl App {
             self.completion.close();
             return;
         }
-        let idx = self.active.min(self.tabs.len() - 1);
+        let idx = self.active_idx().min(self.tabs.len() - 1);
         let (text, caret, single_caret, revision, path, len_chars) = {
             let editor = &self.tabs[idx].editor;
             let sels = editor.selections().selections();
@@ -3598,12 +3873,18 @@ impl App {
             Vec::new()
         };
         let snapshot = self.index.as_ref().map(|h| h.snapshot().clone());
+        let snippet_pool: Vec<(String, String)> = self
+            .snippets
+            .iter()
+            .map(|s| (s.trigger.clone(), s.name.clone()))
+            .collect();
         let candidates = build_candidates(
             &prefix.text,
             &text,
             &current_symbols,
             snapshot.as_deref(),
             path.as_deref(),
+            &snippet_pool,
         );
         let range = prefix.range.clone();
         self.completion.show(idx, range, candidates);
@@ -3617,6 +3898,49 @@ impl App {
     /// `apply_edits`, caret after the completion. Suppresses the
     /// popup until the next buffer change (see field docs).
     fn accept_completion(&mut self, cand_idx: usize) {
+        // Snippet candidates expand as ONE edit (prefix range
+        // replaced by the expanded body) and start a snippet
+        // field session, like Tab-trigger expansion.
+        let snippet_trigger = self
+            .completion
+            .candidates()
+            .get(cand_idx)
+            .filter(|c| c.source == crate::completion::CompletionSource::Snippet)
+            .map(|c| c.name.clone());
+        if let Some(trigger) = &snippet_trigger {
+            if let Some(snippet) =
+                crate::snippets::snippet_by_trigger(&self.snippets, trigger).cloned()
+            {
+                let Some((range, _, _)) = self.completion.accept_edit(cand_idx) else {
+                    return;
+                };
+                self.snippet_session = None;
+                let expansion = crate::snippets::expand_body(&snippet.body);
+                let base = range.start;
+                let body = expansion.text.clone();
+                let applied = self.edit_active(|e| e.apply_edits(vec![(range, body)], None));
+                self.completion.close();
+                if applied {
+                    self.completion_blocked_revision = Some(self.active_tab().editor.revision());
+                    match SnippetSession::new(&expansion, base) {
+                        Some(session) => {
+                            let selection = session.current_selection();
+                            self.snippet_session = Some(session);
+                            if let Some(selection) = selection {
+                                self.active_tab_mut().editor.set_selection(selection);
+                            }
+                        }
+                        None => {
+                            self.active_tab_mut()
+                                .editor
+                                .set_selection(Selection::caret(base + expansion.final_caret));
+                        }
+                    }
+                }
+                self.needs_redraw = true;
+                return;
+            }
+        }
         let Some((range, text, caret_after)) = self.completion.accept_edit(cand_idx) else {
             return;
         };
@@ -3640,7 +3964,7 @@ impl App {
             return;
         };
         self.completion.close();
-        let side_by_side = self.split.is_some();
+        let side_by_side = self.pane_count() > 1;
         match cand.definition {
             Some(def) => {
                 self.notice = None;
@@ -3890,40 +4214,20 @@ impl App {
         if self.spell_enabled {
             self.refresh_spell_tab(idx);
         }
-        if idx != self.active {
+        if idx != self.active_idx() {
             self.refresh_git();
         }
-        if let Some(mut split) = self.split {
-            if split.is_other_tab(idx) {
-                self.focus_pane(!split.focus_right);
-                return;
-            }
-            if idx == self.active {
-                self.needs_redraw = true;
-                return;
-            }
-            split.set_focused_tab(idx);
-            self.split = Some(split);
-            self.active = idx;
-            self.preedit = None;
-            if split.focus_right {
-                self.right_scroll_y = 0.0;
-            } else {
-                self.scroll_y = 0.0;
-            }
+        // Already visible in some pane: just focus that pane.
+        if self.focus_pane_showing(idx) {
             self.ensure_caret_visible();
             self.refresh_find_matches();
             self.needs_redraw = true;
             self.update_title();
             return;
         }
-        if idx == self.active {
-            self.needs_redraw = true;
-            return;
-        }
-        self.active = idx;
+        self.set_active_tab(idx);
+        self.focused_pane_mut().scroll_y = 0.0;
         self.preedit = None;
-        self.scroll_y = 0.0;
         self.ensure_caret_visible();
         self.refresh_find_matches();
         self.needs_redraw = true;
@@ -3935,6 +4239,23 @@ impl App {
     /// Opens `path` as a permanent tab (double-click in the
     /// sidebar): promotes an existing preview, else opens via
     /// [`Self::open_or_switch`].
+    /// Opens `path` permanently in the other pane (Tab
+    /// Multi-Select: Cmd+click on a sidebar file or Goto row),
+    /// enabling the split when it was off. Focus stays put.
+    fn open_file_in_other_pane(&mut self, path: &Path) {
+        if looks_binary_path(path) {
+            self.notice = Some(format!("Binary file — not opened: {}", path.display()));
+            self.needs_redraw = true;
+            return;
+        }
+        let idx = self.ensure_tab(path);
+        if idx < self.tabs.len() {
+            self.tabs[idx].preview = false;
+            self.open_tab_in_other_pane(idx);
+        }
+        self.needs_redraw = true;
+    }
+
     fn open_permanent(&mut self, path: &Path) {
         if let Some(idx) = self.find_tab_for_path(path) {
             self.tabs[idx].preview = false;
@@ -3953,6 +4274,11 @@ impl App {
             self.switch_tab(idx);
             return;
         }
+        if looks_binary_path(path) {
+            self.notice = Some(format!("Binary file — not opened: {}", path.display()));
+            self.needs_redraw = true;
+            return;
+        }
         if let Some(idx) = self
             .tabs
             .iter()
@@ -3966,7 +4292,7 @@ impl App {
             return;
         }
         self.open_or_switch(path);
-        let idx = self.active.min(self.tabs.len() - 1);
+        let idx = self.active_idx().min(self.tabs.len() - 1);
         self.tabs[idx].preview = true;
     }
 
@@ -3976,26 +4302,21 @@ impl App {
             self.switch_tab(idx);
             return;
         }
+        if looks_binary_path(path) {
+            self.notice = Some(format!("Binary file — not opened: {}", path.display()));
+            self.needs_redraw = true;
+            return;
+        }
         self.tabs.push(Tab::new(Some(path.to_path_buf())));
-        self.active = self.tabs.len() - 1;
+        self.set_active_tab(self.tabs.len() - 1);
         self.completion.close();
         self.refresh_git();
-        let idx = self.active;
+        let idx = self.active_idx();
         let App { tabs, syntax, .. } = &mut *self;
         tabs[idx].sync_syntax(syntax, "");
-        // New tab opens in the focused pane; the other pane (if
-        // split) keeps its tab and scroll.
-        if let Some(mut split) = self.split {
-            split.set_focused_tab(idx);
-            self.split = Some(split);
-            if split.focus_right {
-                self.right_scroll_y = 0.0;
-            } else {
-                self.scroll_y = 0.0;
-            }
-        } else {
-            self.scroll_y = 0.0;
-        }
+        // New tab opens in the focused pane; other panes keep
+        // their tabs and scrolls.
+        self.focused_pane_mut().scroll_y = 0.0;
         self.refresh_find_matches();
         self.needs_redraw = true;
         self.update_title();
@@ -4031,30 +4352,23 @@ impl App {
             - self.python_console_height()
             - line_h)
             .max(line_h);
-        let (caret_line, _) = {
+        let (caret_line, caret_col) = {
             let editor = &self.active_tab().editor;
             let head = editor.primary_selection().map_or(0, |s| s.head);
             editor.buffer().char_to_line_col(head)
         };
-        let top = caret_line as f32 * line_h;
-        let scroll = if self.focus_right_pane() {
-            &mut self.right_scroll_y
-        } else {
-            &mut self.scroll_y
-        };
+        // Visual-row space (folds/wrap), not buffer lines.
+        let tab_idx = self.active_idx().min(self.tabs.len().saturating_sub(1));
+        let cols = self.focused_wrap_cols();
+        let rows = self.display_rows_for(tab_idx, cols);
+        let top = visual_row_of(&rows, caret_line, caret_col) as f32 * line_h;
+        let scroll = &mut self.focused_pane_mut().scroll_y;
         if top < *scroll {
             *scroll = top;
         } else if top + line_h > *scroll + viewport {
             *scroll = top + line_h - viewport;
         }
         *scroll = scroll.max(0.0);
-    }
-
-    /// Whether the split's right pane is the focused pane (false
-    /// in single-pane mode, where `scroll_y`/`active` behave
-    /// exactly as before panels existed).
-    fn focus_right_pane(&self) -> bool {
-        self.split.is_some_and(|s| s.focus_right)
     }
 
     /// Sidebar width in physical px: the full logical width when
@@ -4210,7 +4524,7 @@ impl App {
             return;
         }
         self.spell_enabled = true;
-        let active = self.active.min(self.tabs.len().saturating_sub(1));
+        let active = self.active_idx().min(self.tabs.len().saturating_sub(1));
         self.refresh_spell_tab(active);
         let caret = self
             .active_tab()
@@ -4287,43 +4601,76 @@ impl App {
     /// one tab open it is a no-op (same-file clones are deferred).
     /// Closing keeps the focused pane's tab active at its scroll.
     fn toggle_split(&mut self) {
-        match self.split {
-            Some(split) => {
-                if split.focus_right {
-                    self.scroll_y = self.right_scroll_y;
-                }
-                self.split = None;
-                self.right_scroll_y = 0.0;
-            }
-            None => {
-                let Some(right) = other_tab_choice(self.tabs.len(), self.active) else {
-                    self.needs_redraw = true;
-                    return;
-                };
-                self.split = Some(SplitPanes::new(self.active, right));
-                self.right_scroll_y = 0.0;
-            }
+        if self.pane_count() > 1 {
+            // Collapse to the focused pane only.
+            let focused = *self.focused_pane();
+            self.panes = vec![vec![focused]];
+            self.pane_focus = (0, 0);
+            self.compare = None;
+        } else {
+            let Some(right) = other_tab_choice(self.tabs.len(), self.active_idx()) else {
+                self.needs_redraw = true;
+                return;
+            };
+            let id = self.alloc_pane_id();
+            self.panes[0].push(Pane::new(id, right));
         }
         self.needs_redraw = true;
     }
 
-    /// Focuses one pane of the split (also used for Cmd+click-tab
-    /// routing): syncs `active` to that pane's tab so all existing
-    /// active-tab helpers route to the focused pane unchanged.
-    fn focus_pane(&mut self, right: bool) {
-        let Some(split) = self.split.as_mut() else {
-            return;
-        };
-        if split.focus_right == right {
+    /// Splits the focused pane, duplicating its tab into a new
+    /// pane to the right (`right`) or in a new row below
+    /// (`down`). Focus moves to the new pane. This is also how
+    /// the same file gets two panes (shared buffer/caret).
+    fn split_focused_pane(&mut self, down: bool) {
+        let (r, c) = self.pane_focus;
+        let tab = self.panes[r][c].tab;
+        let id = self.alloc_pane_id();
+        if down {
+            self.panes.insert(r + 1, vec![Pane::new(id, tab)]);
+            self.pane_focus = (r + 1, 0);
+        } else {
+            self.panes[r].insert(c + 1, Pane::new(id, tab));
+            self.pane_focus = (r, c + 1);
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Closes the focused pane (no-op when it is the only pane).
+    fn close_focused_pane(&mut self) {
+        if self.pane_count() <= 1 {
+            self.needs_redraw = true;
             return;
         }
-        split.focus_right = right;
+        let (r, c) = self.pane_focus;
+        self.panes[r].remove(c);
+        if self.panes[r].is_empty() {
+            self.panes.remove(r);
+            let nr = r.min(self.panes.len() - 1);
+            self.pane_focus = (nr, 0);
+        } else {
+            self.pane_focus = (r, c.min(self.panes[r].len() - 1));
+        }
+        if self.pane_count() < 2 {
+            self.compare = None;
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Focuses a pane by id (click routing): closes overlays
+    /// tied to the previous pane's caret context and re-syncs
+    /// find matches/title, like the old two-pane focus switch.
+    fn focus_pane_id(&mut self, id: u64) {
+        if self.focused_pane_id() == id {
+            return;
+        }
+        self.focus_pane_id_raw(id);
         self.completion.close();
-        self.active = split.focused();
         self.preedit = None;
         self.last_click = None;
         self.drag_anchor = None;
         self.drag_tab = None;
+        self.drag_pane = None;
         self.ensure_caret_visible();
         self.refresh_find_matches();
         self.needs_redraw = true;
@@ -4338,26 +4685,25 @@ impl App {
         if idx >= self.tabs.len() {
             return;
         }
-        match self.split {
-            None => {
-                if idx == self.active {
-                    return;
-                }
-                self.split = Some(SplitPanes::new(self.active, idx));
-                self.right_scroll_y = 0.0;
+        if self.pane_count() == 1 {
+            if idx == self.focused_pane().tab {
+                return;
             }
-            Some(mut split) => {
-                if split.is_focused_tab(idx) || split.is_other_tab(idx) {
-                    return;
+            let id = self.alloc_pane_id();
+            self.panes[0].push(Pane::new(id, idx));
+        } else {
+            if self.panes.iter().flatten().any(|p| p.tab == idx) {
+                return;
+            }
+            let fid = self.focused_pane_id();
+            'outer: for row in &mut self.panes {
+                for pane in row.iter_mut() {
+                    if pane.id != fid {
+                        pane.tab = idx;
+                        pane.scroll_y = 0.0;
+                        break 'outer;
+                    }
                 }
-                if split.focus_right {
-                    split.left = idx;
-                    self.scroll_y = 0.0;
-                } else {
-                    split.right = idx;
-                    self.right_scroll_y = 0.0;
-                }
-                self.split = Some(split);
             }
         }
         self.needs_redraw = true;
@@ -4377,11 +4723,7 @@ impl App {
             e.set_selection(Selection::caret(at));
         });
         let scroll = scroll_to_center_line(line, line_h, self.text_height, total);
-        if self.focus_right_pane() {
-            self.right_scroll_y = scroll;
-        } else {
-            self.scroll_y = scroll;
-        }
+        self.focused_pane_mut().scroll_y = scroll;
         self.needs_redraw = true;
     }
 
@@ -4402,6 +4744,7 @@ impl App {
         self.preedit = None;
         self.drag_anchor = None;
         self.drag_tab = None;
+        self.drag_pane = None;
         self.column_drag = None;
         self.completion.close();
         self.hover.hide();
@@ -4411,22 +4754,13 @@ impl App {
         self.close_python_console();
         self.chord_tracker.clear();
         self.tabs.push(Tab::new(None));
-        self.active = self.tabs.len() - 1;
-        let idx = self.active;
+        self.set_active_tab(self.tabs.len() - 1);
+        let idx = self.active_idx();
         let App { tabs, syntax, .. } = &mut *self;
         tabs[idx].sync_syntax(syntax, "");
-        // New tab opens in the focused pane; the other pane (if
-        // split) keeps its tab and scroll.
-        let split_focus_right = self.split.is_some_and(|s| s.focus_right);
-        if let Some(mut split) = self.split {
-            split.set_focused_tab(idx);
-            self.split = Some(split);
-        }
-        if split_focus_right {
-            self.right_scroll_y = 0.0;
-        } else {
-            self.scroll_y = 0.0;
-        }
+        // New tab opens in the focused pane; other panes keep
+        // their tabs and scrolls.
+        self.focused_pane_mut().scroll_y = 0.0;
         self.refresh_find_matches();
         self.needs_redraw = true;
         self.update_title();
@@ -4521,6 +4855,22 @@ impl App {
     /// Folder…) and adopts it as the workspace: sidebar tree,
     /// project index, and git status repoint at it and the
     /// sidebar is shown. Open tabs are kept.
+    /// Folder button in the Find-in-Files panel: picks the
+    /// folder subsequent searches walk (instead of the
+    /// workspace root) and re-runs the search.
+    fn choose_find_folder(&mut self) {
+        self.focus_window();
+        let mut dialog = rfd::FileDialog::new().set_title("Choose Folder to Search");
+        if let Some(window) = &self.window {
+            dialog = dialog.set_parent(window.as_ref());
+        }
+        if let Some(path) = dialog.pick_folder() {
+            self.find_files.set_folder(Some(path));
+            self.refresh_find_files_search();
+        }
+        self.needs_redraw = true;
+    }
+
     fn open_folder_dialog(&mut self) {
         self.focus_window();
         let mut dialog = rfd::FileDialog::new().set_title("Open Folder");
@@ -4536,6 +4886,7 @@ impl App {
     /// [`Self::open_folder_dialog`]) and shows the sidebar tree.
     fn open_workspace_folder(&mut self, root: PathBuf) {
         self.workspace_root = Some(root.clone());
+        self.find_files.set_folder(None);
         self.sidebar_built = false;
         self.sidebar_entries.clear();
         self.workspace_walked = false;
@@ -4594,7 +4945,7 @@ impl App {
                     // Adopt the chosen path and the language it
                     // implies; drop the parse tree so the next sync
                     // is a full parse under the new language.
-                    let idx = self.active.min(self.tabs.len() - 1);
+                    let idx = self.active_idx().min(self.tabs.len() - 1);
                     let App { tabs, syntax, .. } = &mut *self;
                     tabs[idx].path = Some(path.clone());
                     tabs[idx].language = LanguageId::from_path(&path);
@@ -4627,6 +4978,207 @@ impl App {
     /// outcome; the status notice is posted here as in
     /// [`Self::save_inner`]. Direct tab edits are used instead of
     /// `edit_active` so a non-active tab can be saved in place.
+    /// Converts every line ending in the active buffer to LF
+    /// or CRLF as one edit, preserving the caret's line/column.
+    fn convert_line_endings_active(&mut self, crlf: bool) {
+        let (text, caret) = {
+            let tab = self.active_tab();
+            let caret = tab
+                .editor
+                .primary_selection()
+                .map_or((0, 0), |s| tab.editor.buffer().char_to_line_col(s.head));
+            (tab.editor.text(), caret)
+        };
+        let converted = convert_line_endings(&text, crlf);
+        let target = if crlf { "CRLF" } else { "LF" };
+        if converted == text {
+            self.notice = Some(format!("Line endings already {target}"));
+            self.needs_redraw = true;
+            return;
+        }
+        let len = text.chars().count();
+        let (line, col) = caret;
+        self.edit_active(|e| {
+            e.apply_edits(vec![(0..len, converted)], None);
+            let buffer = e.buffer();
+            let line = line.min(buffer.len_lines().saturating_sub(1));
+            let pos =
+                buffer.line_to_char(line) + col.min(buffer.line_content(line).chars().count());
+            e.set_selection(Selection::caret(pos));
+            true
+        });
+        self.notice = Some(format!("Converted line endings to {target}"));
+        self.needs_redraw = true;
+    }
+
+    /// Reindents the primary selection's lines (or the whole
+    /// buffer when the selection is a caret) to the computed
+    /// bracket/colon depth, using the tab's effective indent
+    /// unit. The caret's line/column is preserved.
+    fn reindent_active(&mut self) {
+        let tab = self.active_tab();
+        let python = tab.language == LanguageId::Python;
+        let unit = self.indent_unit_for(tab);
+        let editor = &tab.editor;
+        let buffer = editor.buffer();
+        let total = buffer.len_lines();
+        let lines: Vec<String> = (0..total)
+            .map(|i| buffer.line_content(i).to_string())
+            .collect();
+        let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        let levels = reindent_levels(&line_refs, python);
+        let primary = editor.primary_selection();
+        let (scope, caret) = match primary {
+            Some(sel) if !sel.is_caret() => {
+                let a = buffer.char_to_line(sel.start().min(sel.end()));
+                let b = buffer.char_to_line(sel.end().max(sel.start()));
+                let head = sel.head;
+                (
+                    (a..=b).collect::<Vec<usize>>(),
+                    buffer.char_to_line_col(head),
+                )
+            }
+            Some(sel) => (
+                (0..total).collect::<Vec<usize>>(),
+                buffer.char_to_line_col(sel.head),
+            ),
+            None => ((0..total).collect::<Vec<usize>>(), (0, 0)),
+        };
+        let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        for line in scope {
+            let text = &lines[line];
+            let ws_len = text.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+            let replacement = if text.trim().is_empty() {
+                String::new()
+            } else {
+                unit.repeat(levels[line])
+            };
+            let ws_end = text
+                .char_indices()
+                .nth(ws_len)
+                .map_or(text.len(), |(b, _)| b);
+            if &text[..ws_end] != replacement.as_str() {
+                let start = buffer.line_to_char(line);
+                edits.push((start..start + ws_len, replacement));
+            }
+        }
+        if edits.is_empty() {
+            self.notice = Some("Nothing to reindent".to_string());
+            self.needs_redraw = true;
+            return;
+        }
+        let (caret_line, caret_col) = caret;
+        self.edit_active(|e| {
+            e.apply_edits(edits, None);
+            let buffer = e.buffer();
+            let line = caret_line.min(buffer.len_lines().saturating_sub(1));
+            let line_len = buffer.line_content(line).chars().count();
+            let pos = buffer.line_to_char(line) + caret_col.min(line_len);
+            e.set_selection(Selection::caret(pos));
+            true
+        });
+        self.notice = Some("Reindented".to_string());
+        self.needs_redraw = true;
+    }
+
+    /// Compare Two Files command: pick two files, open them
+    /// in the split panes, and shade lines that differ.
+    fn compare_files_dialog(&mut self) {
+        let pick = |title: &str, app: &App| -> Option<PathBuf> {
+            app.focus_window();
+            let mut dialog = rfd::FileDialog::new().set_title(title);
+            if let Some(window) = &app.window {
+                dialog = dialog.set_parent(window.as_ref());
+            }
+            dialog.pick_file()
+        };
+        let Some(left) = pick("Compare: First File", self) else {
+            return;
+        };
+        if left.is_dir() {
+            self.notice = Some("Compare needs two files, not folders".to_string());
+            self.needs_redraw = true;
+            return;
+        }
+        let Some(right) = pick("Compare: Second File", self) else {
+            return;
+        };
+        if right.is_dir() {
+            self.notice = Some("Compare needs two files, not folders".to_string());
+            self.needs_redraw = true;
+            return;
+        }
+        if Self::paths_same_file(&left, &right) {
+            self.notice = Some("Pick two different files to compare".to_string());
+            self.needs_redraw = true;
+            return;
+        }
+        self.start_compare(left, right);
+    }
+
+    /// Opens `left`/`right` in the two panes and computes the
+    /// initial diff shading.
+    fn start_compare(&mut self, left: PathBuf, right: PathBuf) {
+        if looks_binary_path(&left) || looks_binary_path(&right) {
+            self.notice = Some("Binary file — not compared".to_string());
+            self.needs_redraw = true;
+            return;
+        }
+        let left_idx = self.ensure_tab(&left);
+        let right_idx = self.ensure_tab(&right);
+        self.tabs[left_idx].preview = false;
+        self.tabs[right_idx].preview = false;
+        let lid = self.alloc_pane_id();
+        let rid = self.alloc_pane_id();
+        self.panes = vec![vec![Pane::new(lid, left_idx), Pane::new(rid, right_idx)]];
+        self.pane_focus = (0, 0);
+        self.set_active_tab(left_idx);
+        self.compare = Some(CompareState {
+            left,
+            right,
+            left_changed: std::collections::BTreeSet::new(),
+            right_changed: std::collections::BTreeSet::new(),
+        });
+        self.refresh_compare();
+        self.notice = Some(format!(
+            "Comparing {} ↔ {}",
+            self.tabs[left_idx].title(),
+            self.tabs[right_idx].title()
+        ));
+        self.update_title();
+        self.needs_redraw = true;
+    }
+
+    /// Recomputes the diff shading from the current buffers of
+    /// the two compared files (called on open and after edits).
+    fn refresh_compare(&mut self) {
+        let Some(cmp) = &self.compare else {
+            return;
+        };
+        let (left_path, right_path) = (cmp.left.clone(), cmp.right.clone());
+        let Some(left_idx) = self.find_tab_for_path(&left_path) else {
+            return;
+        };
+        let Some(right_idx) = self.find_tab_for_path(&right_path) else {
+            return;
+        };
+        let collect = |tabs: &[Tab], idx: usize| -> Vec<String> {
+            let buffer = tabs[idx].editor.buffer();
+            (0..buffer.len_lines())
+                .map(|i| buffer.line_content(i).to_string())
+                .collect()
+        };
+        let left_lines = collect(&self.tabs, left_idx);
+        let right_lines = collect(&self.tabs, right_idx);
+        let left_refs: Vec<&str> = left_lines.iter().map(|s| s.as_str()).collect();
+        let right_refs: Vec<&str> = right_lines.iter().map(|s| s.as_str()).collect();
+        let (left_changed, right_changed) = diff_changed_lines(&left_refs, &right_refs);
+        if let Some(cmp) = &mut self.compare {
+            cmp.left_changed = left_changed;
+            cmp.right_changed = right_changed;
+        }
+    }
+
     /// Saves every dirty tab in order. Pathed tabs write
     /// directly; untitled tabs prompt for a path (cancelling
     /// one stops the sweep). The final notice summarises.
@@ -4818,7 +5370,7 @@ impl App {
     /// Applies an encoding choice to the active tab (used on
     /// the next save; the buffer text itself is unaffected).
     fn set_active_encoding(&mut self, encoding: crate::encoding::Encoding) {
-        let idx = self.active.min(self.tabs.len() - 1);
+        let idx = self.active_idx().min(self.tabs.len() - 1);
         self.tabs[idx].encoding = encoding;
         self.notice = Some(format!("Encoding: {}", encoding.label()));
         self.needs_redraw = true;
@@ -4850,7 +5402,7 @@ impl App {
     /// language, re-parses the buffer under it (refreshing spans
     /// and spellcheck state), and posts the notice.
     fn set_active_language(&mut self, language: LanguageId) {
-        let idx = self.active.min(self.tabs.len() - 1);
+        let idx = self.active_idx().min(self.tabs.len() - 1);
         let text = self.tabs[idx].editor.text();
         let App { tabs, syntax, .. } = &mut *self;
         tabs[idx].language = language;
@@ -5091,7 +5643,7 @@ impl App {
     /// Activates the next tab, wrapping around (`Ctrl+Tab`).
     fn next_tab(&mut self) {
         if !self.tabs.is_empty() {
-            let next = (self.active + 1) % self.tabs.len();
+            let next = (self.active_idx() + 1) % self.tabs.len();
             self.switch_tab(next);
         }
     }
@@ -5101,7 +5653,7 @@ impl App {
     fn prev_tab(&mut self) {
         if !self.tabs.is_empty() {
             let n = self.tabs.len();
-            let prev = (self.active + n - 1) % n;
+            let prev = (self.active_idx() + n - 1) % n;
             self.switch_tab(prev);
         }
     }
@@ -5216,6 +5768,14 @@ impl App {
     }
 
     fn close_tab_inner(&mut self, idx: usize) {
+        if let (Some(cmp), Some(path)) = (
+            &self.compare,
+            self.tabs.get(idx).and_then(|t| t.path.as_deref()),
+        ) {
+            if Self::paths_same_file(path, &cmp.left) || Self::paths_same_file(path, &cmp.right) {
+                self.compare = None;
+            }
+        }
         self.snippet_session = None;
         if idx >= self.tabs.len() {
             return;
@@ -5224,19 +5784,22 @@ impl App {
         if self.tabs.is_empty() {
             self.tabs.push(Tab::new(None));
         }
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
-        } else if idx < self.active {
-            self.active -= 1;
+        if self.active_idx() >= self.tabs.len() {
+            self.set_active_tab(self.tabs.len() - 1);
+        } else if idx < self.active_idx() {
+            self.set_active_tab(self.active_idx() - 1);
         }
-        if let Some(split) = self.split {
-            self.split = remap_after_close(split, idx, self.tabs.len(), self.active);
-            if self.split.is_none() && split.focus_right {
-                self.scroll_y = self.right_scroll_y;
-                self.right_scroll_y = 0.0;
-            } else if let Some(s2) = self.split {
-                // Keep `active` mirroring the focused pane.
-                self.active = s2.focused();
+        // Remap pane tab indices after the removal; panes that
+        // showed the closed tab fall back to the tab that took
+        // its place (or the last tab).
+        let fallback = idx.min(self.tabs.len() - 1);
+        for row in &mut self.panes {
+            for pane in row.iter_mut() {
+                if pane.tab == idx {
+                    pane.tab = fallback;
+                } else if pane.tab > idx {
+                    pane.tab -= 1;
+                }
             }
         }
         self.preedit = None;
@@ -5245,6 +5808,7 @@ impl App {
         self.chord_tracker.clear();
         self.drag_anchor = None;
         self.drag_tab = None;
+        self.drag_pane = None;
         self.column_drag = None;
         self.minimap_drag = false;
         self.refresh_find_matches();
@@ -6027,7 +6591,7 @@ impl App {
                     0.0,
                     y + 2.0 * scale,
                     width,
-                    line_h - 4.0 * scale,
+                    line_h - 4.0 * self.scale as f32,
                     theme.rgba(theme.selection),
                 );
             }
@@ -6260,6 +6824,45 @@ impl App {
             );
             self.ff_rects
                 .push((FindFilesClick::ReplaceAllButton, btn_x, y1, btn_w, line_h));
+            // Folder button: explicit search root override.
+            let folder_label = match self.find_files.folder() {
+                Some(path) => {
+                    let name = path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                    format!("Folder: {name}")
+                }
+                None => "Folder: Workspace".to_string(),
+            };
+            let folder_w = folder_label.chars().count().min(34) as f32 * cw + pad * 0.8;
+            let folder_x = btn_x + btn_w + pad * 0.5;
+            if folder_x + folder_w <= width {
+                quads.rect(
+                    folder_x,
+                    y1 + 2.0 * scale,
+                    folder_w,
+                    line_h - 4.0 * scale,
+                    button_bg,
+                );
+                let shown: String = folder_label.chars().take(34).collect();
+                draw_segments(
+                    &mut self.font_system,
+                    &mut self.swash,
+                    line_buffer,
+                    &mut self.atlas,
+                    quads,
+                    &[(shown, fg)],
+                    &default_attrs,
+                    folder_x + pad * 0.4,
+                    y1,
+                    folder_w,
+                    line_h,
+                    None,
+                );
+                self.ff_rects
+                    .push((FindFilesClick::ChooseFolder, folder_x, y1, folder_w, line_h));
+            }
         }
         // Row 2: include / exclude glob fields.
         let y2 = y0 + line_h * 2.0;
@@ -6462,7 +7065,7 @@ impl App {
         if self.overlay_open() || self.preedit.is_some() || !self.completion.is_open() {
             return;
         }
-        let idx = self.active.min(self.tabs.len().saturating_sub(1));
+        let idx = self.active_idx().min(self.tabs.len().saturating_sub(1));
         if self.completion.tab() != Some(idx) {
             return;
         }
@@ -6475,7 +7078,7 @@ impl App {
         let cw = self.char_width.max(1.0);
         let candidates = self.completion.candidates().to_vec();
         let selected = self.completion.selected_index();
-        let rows: Vec<(String, String)> = candidates
+        let rows: Vec<(String, String, String)> = candidates
             .iter()
             .map(|c| {
                 let detail = match &c.definition {
@@ -6485,12 +7088,14 @@ impl App {
                     Some(_) => "current file".to_string(),
                     None => String::new(),
                 };
-                (format!("{} {}", c.kind_label, c.name), detail)
+                (c.kind_label.clone(), c.name.clone(), detail)
             })
             .collect();
         let longest = rows
             .iter()
-            .map(|(main, detail)| main.chars().count() + 2 + detail.chars().count())
+            .map(|(kind, name, detail)| {
+                kind.chars().count() + 1 + name.chars().count() + 2 + detail.chars().count()
+            })
             .max()
             .unwrap_or(8);
         let popup_w =
@@ -6524,24 +7129,56 @@ impl App {
             theme.gutter_foreground[2],
         );
         let max_chars = (((popup_w - pad * 1.6) / cw).floor().max(1.0)) as usize;
-        for (i, (main, detail)) in rows.iter().enumerate() {
+        let chip_text_color = Color::rgb(
+            theme.background[0],
+            theme.background[1],
+            theme.background[2],
+        );
+        for (i, (kind, name, detail)) in rows.iter().enumerate() {
             let ry = y + pad * 0.5 + i as f32 * line_h;
             self.completion_rects.push((i, x, ry, popup_w, line_h));
             if i == selected {
                 quads.rect(x, ry, popup_w, line_h, theme.rgba(theme.selection));
             }
-            let main_shown: String = main.chars().take(max_chars).collect();
-            let main_len = main_shown.chars().count();
-            let main_w = main_len as f32 * cw;
+            // Kind chip: small coloured tag with the kind label.
+            let chip_chars = kind.chars().count();
+            let chip_w = chip_chars as f32 * cw + pad * 0.4;
+            let chip_x = x + pad * 0.8;
+            quads.rect(
+                chip_x,
+                ry + 2.0 * (self.scale as f32),
+                chip_w,
+                line_h - 4.0 * (self.scale as f32),
+                theme.rgba(kind_chip_rgb(kind, &theme)),
+            );
             draw_segments(
                 &mut self.font_system,
                 &mut self.swash,
                 line_buffer,
                 &mut self.atlas,
                 quads,
-                &[(main_shown, fg)],
+                &[(kind.clone(), chip_text_color)],
                 &default_attrs,
-                x + pad * 0.8,
+                chip_x + pad * 0.2,
+                ry,
+                chip_w,
+                line_h,
+                None,
+            );
+            let name_x = chip_x + chip_w + cw * 0.5;
+            let name_room = max_chars.saturating_sub(chip_chars + 1);
+            let name_shown: String = name.chars().take(name_room).collect();
+            let main_len = chip_chars + 1 + name_shown.chars().count();
+            let main_w = chip_w + cw * 0.5 + name_shown.chars().count() as f32 * cw;
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(name_shown, fg)],
+                &default_attrs,
+                name_x,
                 ry,
                 popup_w - pad,
                 line_h,
@@ -6559,7 +7196,7 @@ impl App {
                         quads,
                         &[(detail_shown, dim)],
                         &default_attrs,
-                        x + pad * 0.8 + main_w,
+                        chip_x + main_w,
                         ry,
                         popup_w - pad,
                         line_h,
@@ -6649,6 +7286,93 @@ impl App {
     /// the IME caret position. Returns the primary caret's
     /// (line, col) for the status bar.
     #[allow(clippy::too_many_arguments)]
+    /// Visual rows for a tab at `cols` wrap columns, served
+    /// from the per-tab cache when revision/cols/fold-version/
+    /// wrap match (rebuilds are O(file), so they only happen
+    /// on edits and layout changes).
+    fn display_rows_for(&mut self, tab_idx: usize, cols: usize) -> std::rc::Rc<Vec<VisualRow>> {
+        let (rev, fold_version, tab_size, lines, folded_ranges) = {
+            let tab = &self.tabs[tab_idx];
+            let (ts, _) = self.effective_indent(tab);
+            let buffer = tab.editor.buffer();
+            let lines: Vec<String> = (0..buffer.len_lines())
+                .map(|i| buffer.line_content(i).to_string())
+                .collect();
+            let folded_ranges: Vec<(usize, usize)> = tab
+                .fold_ranges
+                .iter()
+                .filter(|r| tab.folded.contains(&r.start_row))
+                .map(|r| (r.start_row, r.end_row))
+                .collect();
+            (
+                tab.editor.revision(),
+                tab.fold_version,
+                ts.max(1) as usize,
+                lines,
+                folded_ranges,
+            )
+        };
+        if let Some((crev, ccols, cfv, cwrap, rows)) = &self.tabs[tab_idx].rows_cache {
+            if *crev == rev && *ccols == cols && *cfv == fold_version && *cwrap == self.word_wrap {
+                return rows.clone();
+            }
+        }
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        let rows = std::rc::Rc::new(display_rows(
+            &refs,
+            &folded_ranges,
+            cols,
+            self.word_wrap,
+            tab_size,
+        ));
+        self.tabs[tab_idx].rows_cache =
+            Some((rev, cols, fold_version, self.word_wrap, rows.clone()));
+        rows
+    }
+
+    /// Toggles folding of the range starting at `line` in a tab.
+    fn toggle_fold(&mut self, tab_idx: usize, line: usize) {
+        let mut changed = false;
+        {
+            let tab = &mut self.tabs[tab_idx];
+            if tab.folded.remove(&line) {
+                changed = true;
+            } else if tab.fold_ranges.iter().any(|r| r.start_row == line) {
+                tab.folded.insert(line);
+                changed = true;
+            }
+            if changed {
+                tab.fold_version += 1;
+            }
+        }
+        if changed {
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Wrap columns for the currently focused pane (mirrors
+    /// `draw_pane`'s width math for caret-visibility use).
+    fn focused_wrap_cols(&self) -> usize {
+        let tab_idx = self.active_idx().min(self.tabs.len().saturating_sub(1));
+        let fid = self.focused_pane_id();
+        let pane_w = self
+            .pane_rects
+            .iter()
+            .find(|(pid, _, _, _, _)| *pid == fid)
+            .map_or(0.0, |r| r.3);
+        let tab = &self.tabs[tab_idx];
+        let digits = tab.editor.buffer().len_lines().to_string().len() as f32;
+        let gutter_w = digits * self.char_width + self.padding() * 2.0;
+        let reserve = if self.minimap_is_visible() {
+            self.minimap_width_phys()
+        } else {
+            0.0
+        };
+        let text_w = (pane_w - gutter_w - self.padding() * 2.0 - reserve).max(self.line_height());
+        ((text_w / self.char_width.max(1.0)).floor() as usize).max(1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_pane(
         &mut self,
         quads: &mut Quads,
@@ -6668,6 +7392,21 @@ impl App {
         let theme = self.theme;
         let line_h = self.line_height();
         let pad = self.padding();
+        // Visual rows (built before the immutable tab borrow
+        // below because the cache needs &mut self on misses).
+        let vrows = {
+            let digits0 = self.tabs[tab_idx]
+                .editor
+                .buffer()
+                .len_lines()
+                .to_string()
+                .len() as f32;
+            let gutter0 = digits0 * self.char_width + pad * 2.0;
+            let origin0 = pane_x + gutter0 + pad;
+            let tw = (pane_x + pane_w - origin0 - pad - reserve_right).max(line_h);
+            let cols0 = ((tw / self.char_width.max(1.0)).floor() as usize).max(1);
+            self.display_rows_for(tab_idx, cols0)
+        };
         let tab = &self.tabs[tab_idx];
         let editor = &tab.editor;
         let buffer = editor.buffer();
@@ -6693,12 +7432,13 @@ impl App {
         );
         let default_attrs = self.default_attrs();
 
-        // --- Visible window ------------------------------------------
-        let max_scroll = ((total_lines as f32 * line_h) - text_height).max(0.0);
+        // --- Visible window (visual rows: folding + wrap) -----
+        let total_rows = vrows.len();
+        let max_scroll = ((total_rows as f32 * line_h) - text_height).max(0.0);
         *scroll_y = (*scroll_y).clamp(0.0, max_scroll);
-        let first_line = (*scroll_y / line_h).floor() as usize;
+        let first_row = (*scroll_y / line_h).floor() as usize;
         let visible_count = (text_height / line_h).ceil() as usize + 1;
-        let last_line = (first_line + visible_count).min(total_lines);
+        let last_row = (first_row + visible_count).min(total_rows);
 
         let primary = editor.primary_selection();
         let (primary_line, primary_col) =
@@ -6727,8 +7467,23 @@ impl App {
 
         let bracket_pair = if focused { bracket_pair } else { None };
 
-        for line_idx in first_line..last_line {
-            let y_top = text_top + line_idx as f32 * line_h - *scroll_y;
+        // Indent-guide colour (gutter foreground blended
+        // toward the background) and the effective tab size.
+        let (guide_tab_size, _) = self.effective_indent(tab);
+        let guide_tab_size = guide_tab_size.max(1) as usize;
+        let guide_rgb: [u8; 3] = [
+            (theme.background[0] as f32 * 0.7 + theme.gutter_foreground[0] as f32 * 0.3) as u8,
+            (theme.background[1] as f32 * 0.7 + theme.gutter_foreground[1] as f32 * 0.3) as u8,
+            (theme.background[2] as f32 * 0.7 + theme.gutter_foreground[2] as f32 * 0.3) as u8,
+        ];
+        let guide_color = theme.rgba(guide_rgb);
+        let diff_left_color = rgba(theme.spell_error, 0.30);
+        let diff_right_color = rgba(theme.scope_string, 0.30);
+
+        for row_idx in first_row..last_row {
+            let vrow = vrows[row_idx];
+            let line_idx = vrow.line;
+            let y_top = text_top + row_idx as f32 * line_h - *scroll_y;
             if y_top + line_h < text_top || y_top > text_top + text_height {
                 continue;
             }
@@ -6747,6 +7502,33 @@ impl App {
                 _ => None,
             };
             let preedit_here = preedit_here.filter(|_| focused);
+            // Visual-row segment of this line. IME preedit
+            // composition forces the full-line row (the splice
+            // math is line-based; other segments are skipped).
+            let line_char_count = line_text.chars().count();
+            let cs = vrow.col_start;
+            let mut ce = vrow.col_end;
+            if preedit_here.is_some() {
+                if cs > 0 {
+                    continue;
+                }
+                ce = line_char_count;
+            }
+            let seg_start_char = line_start_char + cs;
+            let seg_end_char = line_start_char + ce;
+            let seg_byte_start = line_byte_start + char_to_byte_in(&line_text, cs);
+            let seg_text: String = if cs == 0 && ce >= line_char_count {
+                line_text.to_string()
+            } else {
+                line_text[char_to_byte_in(&line_text, cs)..char_to_byte_in(&line_text, ce)]
+                    .to_string()
+            };
+            let is_last_seg = ce >= line_char_count;
+            let local_primary_col = if cs == 0 {
+                primary_col
+            } else {
+                primary_col.saturating_sub(cs)
+            };
             let (display_text, segments, preedit_range) = if let Some(pre) = &preedit_here {
                 let col = primary_col;
                 let split = char_to_byte_in(&line_text, col);
@@ -6765,8 +7547,8 @@ impl App {
                 )
             } else {
                 (
-                    line_text.clone(),
-                    line_segments(&line_text, line_byte_start, &tab.spans, &theme),
+                    seg_text.clone(),
+                    line_segments(&seg_text, seg_byte_start, &tab.spans, &theme),
                     None,
                 )
             };
@@ -6793,24 +7575,41 @@ impl App {
                 );
             }
 
-            // Selection rects on this line.
-            let content_end_char = line_start_char + line_text.chars().count();
+            // Compare diff shading (lines unique to this side).
+            if let (Some(cmp), Some(path)) = (&self.compare, tab.path.as_deref()) {
+                let color = if Self::paths_same_file(path, &cmp.left)
+                    && cmp.left_changed.contains(&line_idx)
+                {
+                    Some(diff_left_color)
+                } else if Self::paths_same_file(path, &cmp.right)
+                    && cmp.right_changed.contains(&line_idx)
+                {
+                    Some(diff_right_color)
+                } else {
+                    None
+                };
+                if let Some(color) = color {
+                    quads.rect(pane_x + gutter_w, y_top, pane_w - gutter_w, line_h, color);
+                }
+            }
+
+            // Selection rects on this segment.
             for sel in editor.selections().selections() {
                 if sel.is_caret() {
                     continue;
                 }
-                let a = sel.start().max(line_start_char);
-                let b = sel.end().min(content_end_char);
+                let a = sel.start().max(seg_start_char);
+                let b = sel.end().min(seg_end_char);
                 if a >= b {
                     continue;
                 }
-                // Map document chars to display bytes on this line.
+                // Map document chars to display bytes on this segment.
                 let (da, db) = char_range_to_display_bytes(
-                    a - line_start_char,
-                    b - line_start_char,
-                    &line_text,
+                    a - seg_start_char,
+                    b - seg_start_char,
+                    &display_text,
                     preedit_range,
-                    primary_col,
+                    local_primary_col,
                 );
                 let x0 = x_for_byte(&bounds, da);
                 let x1 = x_for_byte(&bounds, db);
@@ -6827,17 +7626,17 @@ impl App {
             if focused && self.find_bar.is_open() {
                 let current = self.find_bar.current_match();
                 for m in self.find_bar.matches() {
-                    let a = m.start.max(line_start_char);
-                    let b = m.end.min(content_end_char);
+                    let a = m.start.max(seg_start_char);
+                    let b = m.end.min(seg_end_char);
                     if a >= b {
                         continue;
                     }
                     let (da, db) = char_range_to_display_bytes(
-                        a - line_start_char,
-                        b - line_start_char,
-                        &line_text,
+                        a - seg_start_char,
+                        b - seg_start_char,
+                        &display_text,
                         preedit_range,
-                        primary_col,
+                        local_primary_col,
                     );
                     let x0 = x_for_byte(&bounds, da);
                     let x1 = x_for_byte(&bounds, db);
@@ -6853,14 +7652,14 @@ impl App {
             // Bracket-match highlight rects (one char each).
             if let Some((ba, bb)) = bracket_pair {
                 for pos in [ba, bb] {
-                    if pos >= line_start_char && pos < content_end_char {
-                        let col = pos - line_start_char;
+                    if pos >= seg_start_char && pos < seg_end_char {
+                        let col = pos - seg_start_char;
                         let (da, db) = char_range_to_display_bytes(
                             col,
                             col + 1,
-                            &line_text,
+                            &display_text,
                             preedit_range,
-                            primary_col,
+                            local_primary_col,
                         );
                         let x0 = x_for_byte(&bounds, da);
                         let x1 = x_for_byte(&bounds, db);
@@ -6879,12 +7678,16 @@ impl App {
             for sel in editor.selections().selections() {
                 if buffer.char_to_line(sel.head) == line_idx {
                     let col = sel.head - line_start_char;
+                    if !((col >= cs && col < ce) || (is_last_seg && col == ce)) {
+                        continue;
+                    }
+                    let local_col = col - cs;
                     let dbyte = char_range_to_display_bytes(
-                        col,
-                        col,
-                        &line_text,
+                        local_col,
+                        local_col,
+                        &display_text,
                         preedit_range,
-                        primary_col,
+                        local_primary_col,
                     )
                     .0;
                     let cx = origin_x + x_for_byte(&bounds, dbyte);
@@ -6892,6 +7695,33 @@ impl App {
                     if focused && Some(sel.head) == primary.map(|p| p.head) {
                         *caret_out = Some((cx, y_top));
                     }
+                }
+            }
+
+            // Indent guides: one faint vertical line per
+            // indent level inside this line's leading
+            // whitespace (tabs expanded to tab stops).
+            if cs == 0 {
+                let mut indent_cols = 0usize;
+                for ch in display_text.chars() {
+                    match ch {
+                        ' ' => indent_cols += 1,
+                        '\t' => {
+                            indent_cols = (indent_cols / guide_tab_size + 1) * guide_tab_size;
+                        }
+                        _ => break,
+                    }
+                }
+                let mut col = 0usize;
+                while col < indent_cols {
+                    quads.rect(
+                        origin_x + col as f32 * self.char_width,
+                        y_top,
+                        self.scale as f32,
+                        line_h,
+                        guide_color,
+                    );
+                    col += guide_tab_size;
                 }
             }
 
@@ -6944,7 +7774,7 @@ impl App {
                         _ => prev_was_space = false,
                     }
                 }
-                if !buffer.line_ending(line_idx).is_empty() {
+                if is_last_seg && !buffer.line_ending(line_idx).is_empty() {
                     let end_x = bounds.last().map_or(origin_x, |g| origin_x + g.x + g.w);
                     runs.push((end_x, "↵".to_string()));
                 }
@@ -6974,17 +7804,17 @@ impl App {
                 let seg_w = (self.char_width * 0.55).max(1.0);
                 let step = (self.char_width * 1.0).max(seg_w + 1.0);
                 for m in &tab.spell_misspellings {
-                    let a = m.char_range.start.max(line_start_char);
-                    let b = m.char_range.end.min(content_end_char);
+                    let a = m.char_range.start.max(seg_start_char);
+                    let b = m.char_range.end.min(seg_end_char);
                     if a >= b {
                         continue;
                     }
                     let (da, db) = char_range_to_display_bytes(
-                        a - line_start_char,
-                        b - line_start_char,
-                        &line_text,
+                        a - seg_start_char,
+                        b - seg_start_char,
+                        &display_text,
                         preedit_range,
-                        primary_col,
+                        local_primary_col,
                     );
                     let x0 = origin_x + x_for_byte(&bounds, da);
                     let x1 = origin_x + x_for_byte(&bounds, db);
@@ -7012,36 +7842,70 @@ impl App {
                 );
             }
 
-            // Line number (right-aligned in the gutter).
-            let num = (line_idx + 1).to_string();
-            let num_color = if line_idx == primary_line {
-                Color::rgb(
-                    theme.current_line_number[0],
-                    theme.current_line_number[1],
-                    theme.current_line_number[2],
-                )
-            } else {
-                Color::rgb(
-                    theme.gutter_foreground[0],
-                    theme.gutter_foreground[1],
-                    theme.gutter_foreground[2],
-                )
-            };
-            let num_x = pane_x + gutter_w - pad - num.chars().count() as f32 * self.char_width;
-            draw_segments(
-                &mut self.font_system,
-                &mut self.swash,
-                line_buffer,
-                &mut self.atlas,
-                quads,
-                &[(num, num_color)],
-                &default_attrs,
-                num_x.max(pad * 0.5),
-                y_top,
-                gutter_w,
-                line_h,
-                None,
-            );
+            // Fold marker in the gutter (first segment only).
+            if cs == 0 && tab.fold_ranges.iter().any(|r| r.start_row == line_idx) {
+                let folded = tab.folded.contains(&line_idx);
+                let glyph = if folded { "▸" } else { "▾" };
+                let fx = pane_x + pad * 0.5;
+                let fw = self.char_width * 1.5;
+                draw_segments(
+                    &mut self.font_system,
+                    &mut self.swash,
+                    line_buffer,
+                    &mut self.atlas,
+                    quads,
+                    &[(
+                        glyph.to_string(),
+                        Color::rgb(
+                            theme.gutter_foreground[0],
+                            theme.gutter_foreground[1],
+                            theme.gutter_foreground[2],
+                        ),
+                    )],
+                    &default_attrs,
+                    fx,
+                    y_top,
+                    fw,
+                    line_h,
+                    None,
+                );
+                self.fold_rects
+                    .push((tab_idx, line_idx, fx, y_top, fw, line_h));
+            }
+
+            // Line number (right-aligned in the gutter, first
+            // segment of the line only).
+            if cs == 0 {
+                let num = (line_idx + 1).to_string();
+                let num_color = if line_idx == primary_line {
+                    Color::rgb(
+                        theme.current_line_number[0],
+                        theme.current_line_number[1],
+                        theme.current_line_number[2],
+                    )
+                } else {
+                    Color::rgb(
+                        theme.gutter_foreground[0],
+                        theme.gutter_foreground[1],
+                        theme.gutter_foreground[2],
+                    )
+                };
+                let num_x = pane_x + gutter_w - pad - num.chars().count() as f32 * self.char_width;
+                draw_segments(
+                    &mut self.font_system,
+                    &mut self.swash,
+                    line_buffer,
+                    &mut self.atlas,
+                    quads,
+                    &[(num, num_color)],
+                    &default_attrs,
+                    num_x.max(pad * 0.5),
+                    y_top,
+                    gutter_w,
+                    line_h,
+                    None,
+                );
+            }
 
             infos.push(LineInfo {
                 line_idx,
@@ -7052,6 +7916,7 @@ impl App {
                 line_start_char,
                 display_text,
                 preedit_range,
+                col_start: cs,
             });
         }
 
@@ -7087,7 +7952,7 @@ impl App {
             text_height,
             theme.rgba(theme.gutter_background),
         );
-        let idx = self.active.min(self.tabs.len() - 1);
+        let idx = self.active_idx().min(self.tabs.len() - 1);
         let (lens, primary_line, focused_scroll) = {
             let editor = &self.tabs[idx].editor;
             let buffer = editor.buffer();
@@ -7095,11 +7960,7 @@ impl App {
             (
                 line_char_lens(buffer),
                 buffer.char_to_line(head),
-                if self.focus_right_pane() {
-                    self.right_scroll_y
-                } else {
-                    self.scroll_y
-                },
+                self.focused_pane().scroll_y,
             )
         };
         let min_row_h = (MINIMAP_MIN_ROW_H * scale).max(1.0);
@@ -7194,7 +8055,10 @@ impl App {
             );
             return;
         }
-        let active_path = self.tabs.get(self.active).and_then(|t| t.path.clone());
+        let active_path = self
+            .tabs
+            .get(self.active_idx())
+            .and_then(|t| t.path.clone());
         let scroll = self.sidebar.scroll_y();
         let entries = self.sidebar_entries.clone();
         let mut row = 0usize;
@@ -7377,7 +8241,7 @@ impl App {
                 let label = format!("{}{}{}", dirty, t.title(), close);
                 let label_w = label.chars().count() as f32 * self.char_width;
                 let tab_w = label_w + pad * 1.6;
-                let bg = if i == self.active {
+                let bg = if i == self.active_idx() {
                     theme.active_tab_background
                 } else {
                     theme.tab_background
@@ -7390,7 +8254,7 @@ impl App {
                     theme.rgba(bg),
                 );
                 self.tab_rects.push((x, tab_w));
-                let color = if i == self.active {
+                let color = if i == self.active_idx() {
                     fg
                 } else {
                     Color::rgb(
@@ -7424,93 +8288,110 @@ impl App {
             }
         }
 
-        // --- Panes -----------------------------------------------------
-        let mut left_scroll = self.scroll_y;
-        let mut right_scroll = self.right_scroll_y;
-        let mut left_infos: Vec<LineInfo> = Vec::new();
-        let mut right_infos: Vec<LineInfo> = Vec::new();
+        // --- Panes (grid: rows of equal-width columns) -------
+        self.fold_rects.clear();
+        self.pane_rects.clear();
+        let focused_id = self.focused_pane_id();
         let mut caret_rects: Vec<(f32, f32)> = Vec::new();
         let mut caret_out: Option<(f32, f32)> = None;
-        // Zen shows only the focused pane, centred at full
-        // column width, even when a split is on (documented).
-        let split = if self.zen { None } else { self.split };
-        let divider = area_x0 + area_w * 0.5;
-        let (focus_line, focus_col) = if let Some(s) = split {
-            let left_w = divider - area_x0;
-            let right_w = (width - divider).max(line_h);
-            let fl = self.draw_pane(
-                &mut quads,
-                &mut line_buffer,
-                s.left,
-                area_x0,
-                left_w,
-                text_top,
-                text_height,
-                !s.focus_right,
-                if s.focus_right { 0.0 } else { reserve_right },
-                &mut left_scroll,
-                &mut left_infos,
-                &mut caret_out,
-                &mut caret_rects,
-            );
-            let fr = self.draw_pane(
-                &mut quads,
-                &mut line_buffer,
-                s.right,
-                divider,
-                right_w,
-                text_top,
-                text_height,
-                s.focus_right,
-                if s.focus_right { reserve_right } else { 0.0 },
-                &mut right_scroll,
-                &mut right_infos,
-                &mut caret_out,
-                &mut caret_rects,
-            );
-            let scale = self.scale as f32;
-            quads.rect(
-                divider - scale,
-                text_top,
-                (2.0 * scale).max(1.0),
-                text_height,
-                theme.rgba(theme.chrome_background),
-            );
-            self.left_pane_rect = Some((area_x0, text_top, left_w, text_height));
-            self.right_pane_rect = Some((divider, text_top, right_w, text_height));
-            if s.focus_right { fr } else { fl }
-        } else {
-            // Zen with a split focused on the right pane draws
-            // through right_scroll_y (the active pane's scroll);
-            // single-pane mode always uses left_scroll.
-            let pane_scroll = if self.zen && self.focus_right_pane() {
-                &mut right_scroll
-            } else {
-                &mut left_scroll
-            };
+        let mut focused_fl = (0usize, 0usize);
+        let scale = self.scale as f32;
+        if self.zen {
+            // Zen draws only the focused pane, centred at full
+            // column width (documented), even when split.
+            let (r, c) = self.pane_focus;
+            let pane = self.panes[r][c];
+            let mut scroll = pane.scroll_y;
+            let mut infos: Vec<LineInfo> = Vec::new();
             let f = self.draw_pane(
                 &mut quads,
                 &mut line_buffer,
-                self.active,
+                pane.tab,
                 area_x0,
                 area_w,
                 text_top,
                 text_height,
                 true,
                 reserve_right,
-                pane_scroll,
-                &mut left_infos,
+                &mut scroll,
+                &mut infos,
                 &mut caret_out,
                 &mut caret_rects,
             );
-            self.left_pane_rect = Some((area_x0, text_top, area_w, text_height));
-            self.right_pane_rect = None;
-            f
-        };
-        self.scroll_y = left_scroll;
-        self.right_scroll_y = right_scroll;
-        self.line_infos = left_infos;
-        self.right_line_infos = right_infos;
+            self.panes[r][c].scroll_y = scroll;
+            self.pane_rects
+                .push((pane.id, area_x0, text_top, area_w, text_height));
+            self.line_infos = infos;
+            focused_fl = f;
+        } else {
+            let snapshot: Vec<Vec<(u64, usize, f32)>> = self
+                .panes
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|pane| (pane.id, pane.tab, pane.scroll_y))
+                        .collect()
+                })
+                .collect();
+            let n_rows = snapshot.len().max(1) as f32;
+            let row_h = text_height / n_rows;
+            let mut focused_infos: Vec<LineInfo> = Vec::new();
+            for (r, row) in snapshot.iter().enumerate() {
+                let col_w = area_w / (row.len().max(1) as f32);
+                let y0 = text_top + r as f32 * row_h;
+                for (c, &(pid, tab_idx, sy0)) in row.iter().enumerate() {
+                    let x0 = area_x0 + c as f32 * col_w;
+                    let focused = pid == focused_id;
+                    let mut scroll = sy0;
+                    let mut infos: Vec<LineInfo> = Vec::new();
+                    let f = self.draw_pane(
+                        &mut quads,
+                        &mut line_buffer,
+                        tab_idx,
+                        x0,
+                        col_w,
+                        y0,
+                        row_h,
+                        focused,
+                        if focused { reserve_right } else { 0.0 },
+                        &mut scroll,
+                        &mut infos,
+                        &mut caret_out,
+                        &mut caret_rects,
+                    );
+                    self.panes[r][c].scroll_y = scroll;
+                    self.pane_rects.push((pid, x0, y0, col_w, row_h));
+                    if focused {
+                        focused_fl = f;
+                        focused_infos = infos;
+                    } else {
+                        self.infos_by_pane.insert(pid, infos);
+                    }
+                }
+                for ci in 1..row.len() {
+                    let dx = area_x0 + ci as f32 * col_w;
+                    quads.rect(
+                        dx - scale,
+                        y0,
+                        (2.0 * scale).max(1.0),
+                        row_h,
+                        theme.rgba(theme.chrome_background),
+                    );
+                }
+            }
+            for r in 1..snapshot.len() {
+                let dy = text_top + r as f32 * row_h;
+                quads.rect(
+                    area_x0,
+                    dy - scale,
+                    area_w,
+                    (2.0 * scale).max(1.0),
+                    theme.rgba(theme.chrome_background),
+                );
+            }
+            self.line_infos = focused_infos;
+        }
+        let (focus_line, focus_col) = focused_fl;
         self.caret_px = caret_out;
 
         // Carets over the text.
@@ -7521,18 +8402,22 @@ impl App {
 
         // Minimap (focused pane's right edge) + sidebar, drawn
         // over their regions; both are disjoint from the bars.
-        let minimap_edge = if split.is_some_and(|s| !s.focus_right) {
-            divider
-        } else {
-            width
-        };
+        let minimap_edge = self
+            .pane_rects
+            .iter()
+            .find(|(pid, _, _, _, _)| *pid == focused_id)
+            .map_or(width, |(_, rx, _, rw, _)| rx + rw);
         self.draw_minimap(&mut quads, minimap_edge, text_top, text_height);
         self.draw_sidebar(&mut quads, &mut line_buffer);
 
         // --- Status bar ----------------------------------------------
-        let (status_language, status_encoding) = {
-            let t = &self.tabs[self.active];
-            (t.language, t.encoding)
+        let (status_language, status_encoding, status_ending) = {
+            let t = &self.tabs[self.active_idx()];
+            (
+                t.language,
+                t.encoding,
+                dominant_line_ending(t.editor.buffer()),
+            )
         };
         let spell_status = if self.spell_enabled {
             if self.spell_dict.is_none() {
@@ -7540,7 +8425,7 @@ impl App {
             } else {
                 format!(
                     "    spell:{}",
-                    self.tabs[self.active].spell_misspellings.len()
+                    self.tabs[self.active_idx()].spell_misspellings.len()
                 )
             }
         } else {
@@ -7552,10 +8437,11 @@ impl App {
         };
         let status_prefix = format!("Ln {}, Col {}    ", focus_line + 1, focus_col + 1);
         let status = format!(
-            "{}{}    {}{}{}{}",
+            "{}{}    {}    {}{}{}{}",
             status_prefix,
             language_name(status_language),
             status_encoding.label(),
+            status_ending,
             git_segment,
             spell_status,
             match &self.notice {
@@ -7588,7 +8474,12 @@ impl App {
             // Branch hitbox: everything before the git segment
             // is the prefix for the same rect helper.
             self.status_branch_rect = if self.git_info.branch.is_some() {
-                let before_git = format!("{}{}", before_encoding, status_encoding.label());
+                let before_git = format!(
+                    "{}{}    {}",
+                    before_encoding,
+                    status_encoding.label(),
+                    status_ending
+                );
                 Some(status_language_rect(
                     pad,
                     self.char_width,
@@ -7850,79 +8741,85 @@ impl App {
     /// Maps a point to `(tab_idx, char_idx)` using whichever pane
     /// contains it (the single pane when no split). Clicks
     /// above/below the laid-out lines clamp to the nearest line.
-    fn char_at_point_pane(&self, x: f64, y: f64) -> Option<(usize, usize)> {
-        let (infos, tab_idx) = self.pane_infos_at(x, y)?;
-        let ch = self.char_in_infos(infos, tab_idx, x, y)?;
-        Some((tab_idx, ch))
+    /// Id of the pane whose rect contains `(x, y)`; the focused
+    /// pane in zen mode and as the fallback outside all rects.
+    fn pane_at_point(&self, x: f64, y: f64) -> u64 {
+        let focused = self.focused_pane_id();
+        if self.zen {
+            return focused;
+        }
+        let (xf, yf) = (x as f32, y as f32);
+        for row in &self.panes {
+            for pane in row {
+                if let Some(&(_, rx, ry, rw, rh)) = self
+                    .pane_rects
+                    .iter()
+                    .find(|(pid, _, _, _, _)| *pid == pane.id)
+                {
+                    if xf >= rx && xf < rx + rw && yf >= ry && yf < ry + rh {
+                        return pane.id;
+                    }
+                }
+            }
+        }
+        focused
     }
 
-    /// Maps a point to a char in a specific tab's pane (drag
+    /// Laid-out lines for a pane id: the focused pane's live
+    /// `line_infos`, or the cached set for an unfocused pane.
+    fn infos_for_pane(&self, pid: u64) -> Option<&[LineInfo]> {
+        if self.zen || pid == self.focused_pane_id() {
+            return Some(&self.line_infos);
+        }
+        self.infos_by_pane.get(&pid).map(|v| v.as_slice())
+    }
+
+    /// Pane showing `tab_idx`, preferring the focused pane when
+    /// the same file is open in several panes.
+    fn pane_showing(&self, tab_idx: usize) -> Option<u64> {
+        let focused = self.focused_pane();
+        if focused.tab == tab_idx {
+            return Some(focused.id);
+        }
+        self.panes
+            .iter()
+            .flatten()
+            .find(|pane| pane.tab == tab_idx)
+            .map(|pane| pane.id)
+    }
+
+    /// Maps a point to `(pane_id, tab_idx, char_idx)` using the
+    /// pane containing it (the focused pane in zen/outside).
+    /// Clicks above/below the laid-out lines clamp to the
+    /// nearest line.
+    fn char_at_point_pane(&self, x: f64, y: f64) -> Option<(u64, usize, usize)> {
+        let pid = self.pane_at_point(x, y);
+        let (_, tab_idx) = self.pane_pos_of_id(pid)?;
+        let infos = self.infos_for_pane(pid)?;
+        let ch = self.char_in_infos(infos, tab_idx, x, y)?;
+        Some((pid, tab_idx, ch))
+    }
+
+    /// Maps a point to a char in a specific pane (drag
     /// continuation stays in the pane the drag started in).
+    fn char_at_point_in_pane(&self, pid: u64, x: f64, y: f64) -> Option<usize> {
+        let (_, tab_idx) = self.pane_pos_of_id(pid)?;
+        let infos = self.infos_for_pane(pid)?;
+        self.char_in_infos(infos, tab_idx, x, y)
+    }
+
+    /// Maps a point to a char in a specific tab's pane.
     fn char_at_point_for_tab(&self, tab_idx: usize, x: f64, y: f64) -> Option<usize> {
         let (infos, _) = self.pane_infos_for_tab(tab_idx)?;
         self.char_in_infos(infos, tab_idx, x, y)
     }
 
-    /// The `LineInfo` set + tab index for the pane containing
-    /// point `(x, y)`; falls back to the focused pane.
-    fn pane_infos_at(&self, x: f64, y: f64) -> Option<(&[LineInfo], usize)> {
-        if self.zen {
-            // Only the focused pane is drawn (centred); points in
-            // the centring margins clamp to it via line_infos.
-            return Some((
-                &self.line_infos,
-                self.active.min(self.tabs.len().saturating_sub(1)),
-            ));
-        }
-        if let Some(split) = self.split {
-            let xf = x as f32;
-            let in_right = self.right_pane_rect.is_some_and(|(rx, ry, rw, rh)| {
-                xf >= rx && xf < rx + rw && (y as f32) >= ry && (y as f32) < ry + rh
-            });
-            if in_right {
-                return Some((&self.right_line_infos, split.right));
-            }
-            let in_left = self.left_pane_rect.is_some_and(|(rx, ry, rw, rh)| {
-                xf >= rx && xf < rx + rw && (y as f32) >= ry && (y as f32) < ry + rh
-            });
-            if in_left {
-                return Some((&self.line_infos, split.left));
-            }
-            // Outside both rects (e.g. status bar): use the divider.
-            let divider = self
-                .right_pane_rect
-                .map(|(rx, _, _, _)| rx)
-                .unwrap_or(f32::MAX);
-            if xf >= divider {
-                return Some((&self.right_line_infos, split.right));
-            }
-            return Some((&self.line_infos, split.left));
-        }
-        Some((
-            &self.line_infos,
-            self.active.min(self.tabs.len().saturating_sub(1)),
-        ))
-    }
-
     fn pane_infos_for_tab(&self, tab_idx: usize) -> Option<(&[LineInfo], usize)> {
-        if self.zen {
-            if tab_idx == self.active {
-                return Some((&self.line_infos, tab_idx));
-            }
+        let pid = self.pane_showing(tab_idx)?;
+        if self.zen && pid != self.focused_pane_id() {
             return None;
         }
-        if let Some(split) = self.split {
-            if tab_idx == split.right {
-                return Some((&self.right_line_infos, split.right));
-            }
-            if tab_idx == split.left {
-                return Some((&self.line_infos, split.left));
-            }
-        }
-        if tab_idx == self.active {
-            return Some((&self.line_infos, tab_idx));
-        }
-        None
+        Some((self.infos_for_pane(pid)?, tab_idx))
     }
 
     /// Core hit-test over one pane's laid-out lines against
@@ -7965,7 +8862,7 @@ impl App {
             return None;
         }
         let content_len = buffer.line_content_range(info.line_idx).len();
-        Some(info.line_start_char + col.min(content_len))
+        Some(info.line_start_char + (info.col_start + col).min(content_len))
     }
 
     /// Clicks/drags in the tab bar or text area. Handles tab switch,
@@ -8088,6 +8985,8 @@ impl App {
                 // side-by-side (other pane, split enabled).
                 if self.modifiers.super_key() && self.picker.kind() == PickerKind::Intel {
                     self.accept_picker_side(idx, true);
+                } else if self.modifiers.super_key() && self.picker.kind() == PickerKind::Goto {
+                    self.accept_goto_side(idx);
                 } else {
                     self.execute_picker_action(PickerAction::Accept(idx));
                 }
@@ -8168,6 +9067,7 @@ impl App {
         }
         self.chord_tracker.clear();
         self.drag_tab = None;
+        self.drag_pane = None;
         self.column_drag = None;
         self.minimap_drag = false;
         let tab_h = TAB_BAR_H * self.scale as f32;
@@ -8242,6 +9142,8 @@ impl App {
                         self.last_click_count = if is_double { 2 } else { 1 };
                         if entry.is_dir {
                             self.sidebar.toggle_collapsed(&entry.path);
+                        } else if self.modifiers.super_key() {
+                            self.open_file_in_other_pane(&entry.path);
                         } else if is_double {
                             self.open_permanent(&entry.path);
                         } else if let Some(tidx) = self.find_tab_for_path(&entry.path) {
@@ -8289,14 +9191,29 @@ impl App {
             self.on_bar_mouse_down(x, y);
             return;
         }
-        let Some((hit_tab, hit)) = self.char_at_point_pane(x, y) else {
+        // Fold gutter markers toggle folding.
+        {
+            let (xf, yf) = (x as f32, y as f32);
+            let hit = self
+                .fold_rects
+                .iter()
+                .find(|(_, _, rx, ry, rw, rh)| {
+                    xf >= *rx && xf < rx + rw && yf >= *ry && yf < ry + rh
+                })
+                .map(|&(tab_idx, line, _, _, _, _)| (tab_idx, line));
+            if let Some((tab_idx, line)) = hit {
+                self.toggle_fold(tab_idx, line);
+                return;
+            }
+        }
+        let Some((hit_pane, hit_tab, hit)) = self.char_at_point_pane(x, y) else {
             return;
         };
-        // Clicking the unfocused pane focuses it first (active
-        // mirrors the focused pane, so routing below is unchanged).
-        if self.split.is_some_and(|s| s.focused() != hit_tab) {
-            let right = self.split.is_some_and(|s| s.right == hit_tab);
-            self.focus_pane(right);
+        // Clicking an unfocused pane focuses it first (the
+        // active tab mirrors the focused pane, so routing
+        // below is unchanged).
+        if self.focused_pane_id() != hit_pane {
+            self.focus_pane_id(hit_pane);
         }
         // Cmd+click (or Ctrl+click) a word in the editor area =
         // Goto Definition (tab-bar Cmd+click keeps Phase 2 meaning).
@@ -8305,6 +9222,7 @@ impl App {
             return;
         }
         self.drag_tab = Some(hit_tab);
+        self.drag_pane = Some(hit_pane);
         // Click counting (winit does not provide it): same spot
         // within 500ms increments 1 -> 2 (word) -> 3 (line) -> cycles.
         let now = Instant::now();
@@ -8824,7 +9742,8 @@ impl App {
         if !self.overlay_open()
             && self.preedit.is_none()
             && self.completion.is_open()
-            && self.completion.tab() == Some(self.active.min(self.tabs.len().saturating_sub(1)))
+            && self.completion.tab()
+                == Some(self.active_idx().min(self.tabs.len().saturating_sub(1)))
             && !chord.cmd
             && !chord.alt
             && !chord.ctrl
@@ -9063,7 +9982,7 @@ impl App {
                 ChordStep::Normal => {}
             }
             // Cmd+Alt+Backslash = toggle the vertical split.
-            if SplitPanes::is_split_toggle_chord(&chord) {
+            if is_split_toggle_chord(&chord) {
                 self.toggle_split();
                 return KeyOutcome::Handled;
             }
@@ -9169,7 +10088,7 @@ impl App {
                         return KeyOutcome::Handled;
                     }
                     "w" => {
-                        let idx = self.active;
+                        let idx = self.active_idx();
                         self.close_tab(idx);
                         return KeyOutcome::Handled;
                     }
@@ -9399,6 +10318,369 @@ fn should_handle_named_key(named: &NamedKey) -> bool {
     !matches!(named, NamedKey::Space)
 }
 
+/// Line-level diff: indices of lines in `a`/`b` not matched by
+/// the other side (longest-common-subsequence alignment). Falls
+/// back to a multiset comparison when the DP table would be
+/// huge (both files very large).
+fn diff_changed_lines(
+    a: &[&str],
+    b: &[&str],
+) -> (
+    std::collections::BTreeSet<usize>,
+    std::collections::BTreeSet<usize>,
+) {
+    let cap_ok = (a.len() + 1).saturating_mul(b.len() + 1) <= 4_000_000;
+    if !cap_ok {
+        let unmatched = |mine: &[&str], other: &[&str]| -> std::collections::BTreeSet<usize> {
+            let mut counts: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for line in other {
+                *counts.entry(line).or_insert(0) += 1;
+            }
+            mine.iter()
+                .enumerate()
+                .filter(|(_, line)| match counts.get_mut(*line) {
+                    Some(n) if *n > 0 => {
+                        *n -= 1;
+                        false
+                    }
+                    _ => true,
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        return (unmatched(a, b), unmatched(b, a));
+    }
+    let (n, m) = (a.len(), b.len());
+    let cols = m + 1;
+    let mut dp = vec![0u32; (n + 1) * cols];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * cols + j] = if a[i] == b[j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+    let (mut left_changed, mut right_changed) = (
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    );
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            left_changed.insert(i);
+            i += 1;
+        } else {
+            right_changed.insert(j);
+            j += 1;
+        }
+    }
+    for x in i..n {
+        left_changed.insert(x);
+    }
+    for y in j..m {
+        right_changed.insert(y);
+    }
+    (left_changed, right_changed)
+}
+
+/// Converts every line ending in `text` to LF or CRLF
+/// (mixed endings and lone `\r` are normalized).
+fn convert_line_endings(text: &str, crlf: bool) -> String {
+    let normalized: String = text.replace("\r\n", "\n").replace('\r', "\n");
+    if crlf {
+        normalized.replace('\n', "\r\n")
+    } else {
+        normalized
+    }
+}
+
+/// The dominant line ending label (`"CRLF"` if any sampled
+/// line ends CRLF, else `"LF"`).
+fn dominant_line_ending(buffer: &editor_core::Buffer) -> &'static str {
+    let sample = buffer.len_lines().min(200);
+    for i in 0..sample {
+        if buffer.line_ending(i) == "\r\n" {
+            return "CRLF";
+        }
+    }
+    "LF"
+}
+
+/// Whether the first 8 KiB of `path` contain a NUL byte (the
+/// usual binary-file heuristic). Unreadable files pass.
+fn looks_binary_path(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 8192];
+    let Ok(n) = file.read(&mut head) else {
+        return false;
+    };
+    looks_binary(&head[..n])
+}
+
+/// Binary heuristic over a byte slice: any NUL in the sample.
+fn looks_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8192).any(|&b| b == 0)
+}
+
+/// Visual width of one char at visual column `vis` for wrap
+/// breaking (tabs advance to the next tab stop; everything
+/// else counts as one column — the editor is monospace-first).
+fn wrap_char_width(c: char, vis: usize, tab_size: usize) -> usize {
+    if c == '\t' {
+        let ts = tab_size.max(1);
+        ts - (vis % ts)
+    } else {
+        1
+    }
+}
+
+/// Greedy word-wrap breaks for one line: `(col_start, col_end)`
+/// char ranges fitting `cols` visual columns each. Breaks
+/// prefer the last whitespace; overlong words hard-break.
+fn wrap_line_ranges(text: &str, cols: usize, tab_size: usize) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let cols = cols.max(1);
+    let total: usize = {
+        let mut v = 0;
+        for c in &chars {
+            v += wrap_char_width(*c, v, tab_size);
+        }
+        v
+    };
+    if total <= cols {
+        return vec![(0, chars.len())];
+    }
+    let mut segs = Vec::new();
+    let mut start = 0usize;
+    let mut vis = 0usize;
+    let mut last_break: Option<usize> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let w = wrap_char_width(chars[i], vis, tab_size);
+        if vis + w > cols && i > start {
+            let mut br = last_break.filter(|b| *b > start).unwrap_or(i);
+            if br <= start {
+                br = i;
+            }
+            segs.push((start, br));
+            start = br;
+            vis = 0;
+            for c in &chars[start..i] {
+                vis += wrap_char_width(*c, vis, tab_size);
+            }
+            last_break = None;
+            continue;
+        }
+        if chars[i] == ' ' {
+            last_break = Some(i + 1);
+        }
+        vis += w;
+        i += 1;
+    }
+    segs.push((start, chars.len()));
+    segs
+}
+
+/// Builds the visual rows for a pane: one per visible line
+/// segment, skipping lines hidden inside folded ranges
+/// (`folded_ranges` = active `(start_row, end_row)` pairs).
+/// With `wrap` off each visible line is exactly one row.
+fn display_rows(
+    lines: &[&str],
+    folded_ranges: &[(usize, usize)],
+    cols: usize,
+    wrap: bool,
+    tab_size: usize,
+) -> Vec<VisualRow> {
+    let mut ranges: Vec<(usize, usize)> = folded_ranges.to_vec();
+    ranges.sort();
+    let mut rows = Vec::new();
+    let mut hidden_until: Option<usize> = None;
+    for (line_idx, text) in lines.iter().enumerate() {
+        if hidden_until.is_some_and(|end| line_idx <= end) {
+            continue;
+        }
+        if wrap {
+            for (col_start, col_end) in wrap_line_ranges(text, cols, tab_size) {
+                rows.push(VisualRow {
+                    line: line_idx,
+                    col_start,
+                    col_end,
+                });
+            }
+        } else {
+            rows.push(VisualRow {
+                line: line_idx,
+                col_start: 0,
+                col_end: text.chars().count(),
+            });
+        }
+        if let Some(&(_, end)) = ranges.iter().find(|&&(s, _)| s == line_idx) {
+            hidden_until = Some(end);
+        }
+    }
+    rows
+}
+
+/// The visual row index containing `(line, col)` in `rows`
+/// (a caret at a segment boundary belongs to the segment that
+/// starts there, or the line's last segment at end-of-line).
+fn visual_row_of(rows: &[VisualRow], line: usize, col: usize) -> usize {
+    for (i, row) in rows.iter().enumerate() {
+        if row.line != line {
+            continue;
+        }
+        let is_last_seg = rows.get(i + 1).is_none_or(|n| n.line != line);
+        if col >= row.col_start && (col < row.col_end || (is_last_seg && col == row.col_end)) {
+            return i;
+        }
+    }
+    // Caret inside a folded range: land on the fold start row.
+    if let Some(i) = rows.iter().position(|r| r.line > line) {
+        return i.saturating_sub(1);
+    }
+    rows.len().saturating_sub(1)
+}
+
+/// Computes the reindent level (in indent units) for each line.
+///
+/// Brace mode (default): level comes from bracket depth at the
+/// start of the line (a leading closer dedents one level),
+/// ignoring brackets inside strings, `//` comments, and
+/// `/* */` comments. Python mode: a line after a `:`-terminated
+/// line indents one more; `elif`/`else`/`except`/`finally`
+/// dedent one level from the previous line.
+fn reindent_levels(lines: &[&str], python: bool) -> Vec<usize> {
+    if python {
+        return reindent_levels_python(lines);
+    }
+    let mut levels = Vec::with_capacity(lines.len());
+    let mut depth: i32 = 0;
+    let mut in_block_comment = false;
+    for line in lines {
+        let chars: Vec<char> = line.chars().collect();
+        // First significant char (outside strings/comments) for
+        // the leading-closer dedent.
+        let mut first: Option<char> = None;
+        let mut delta: i32 = 0;
+        let mut i = 0usize;
+        let mut in_str: Option<char> = None;
+        while i < chars.len() {
+            let c = chars[i];
+            if in_block_comment {
+                if c == '*' && chars.get(i + 1) == Some(&'/') {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(q) = in_str {
+                if c == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    in_str = None;
+                }
+                i += 1;
+                continue;
+            }
+            match c {
+                '/' if chars.get(i + 1) == Some(&'/') => break,
+                '/' if chars.get(i + 1) == Some(&'*') => {
+                    in_block_comment = true;
+                    i += 2;
+                }
+                '"' | '`' => {
+                    in_str = Some(c);
+                    i += 1;
+                }
+                '\'' => {
+                    // Char literal ('a', '\\n') vs lifetime: only
+                    // a close quote one or two chars on counts as
+                    // a literal; lifetimes ('a, 'static) pass by.
+                    let simple = chars.get(i + 2) == Some(&'\'')
+                        && chars.get(i + 1).is_some_and(|c| *c != '\\');
+                    let escaped =
+                        chars.get(i + 1) == Some(&'\\') && chars.get(i + 3) == Some(&'\'');
+                    if simple || escaped {
+                        in_str = Some('\'');
+                    }
+                    i += 1;
+                }
+                '{' | '(' | '[' => {
+                    if first.is_none() {
+                        first = Some(c);
+                    }
+                    delta += 1;
+                    i += 1;
+                }
+                '}' | ')' | ']' => {
+                    if first.is_none() {
+                        first = Some(c);
+                    }
+                    delta -= 1;
+                    i += 1;
+                }
+                _ => {
+                    if first.is_none() && !c.is_whitespace() {
+                        first = Some(c);
+                    }
+                    i += 1;
+                }
+            }
+        }
+        let leading_closer = matches!(first, Some('}' | ')' | ']'));
+        let level = (depth - i32::from(leading_closer)).max(0);
+        levels.push(level as usize);
+        depth = (depth + delta).max(0);
+    }
+    levels
+}
+
+/// Python-mode levels for [`reindent_levels`].
+fn reindent_levels_python(lines: &[&str]) -> Vec<usize> {
+    let mut levels = Vec::with_capacity(lines.len());
+    let mut prev_level = 0usize;
+    let mut prev_opens = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            levels.push(prev_level);
+            continue;
+        }
+        let word_end = trimmed
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(trimmed.len());
+        let word = &trimmed[..word_end];
+        let dedent_kw = matches!(word, "elif" | "else" | "except" | "finally");
+        let level = if prev_opens {
+            prev_level + 1
+        } else if dedent_kw {
+            prev_level.saturating_sub(1)
+        } else {
+            prev_level
+        };
+        levels.push(level);
+        prev_level = level;
+        // A trailing `:` (outside a trailing comment) opens a block.
+        let code = trimmed.split(" #").next().unwrap_or(trimmed);
+        prev_opens = code.trim_end().ends_with(':');
+    }
+    levels
+}
+
 /// The indent unit the buffer uses: a tab if any line is tab-indented,
 /// otherwise four spaces.
 /// Detects indentation from buffer content (Sublime-style):
@@ -9494,17 +10776,26 @@ impl ApplicationHandler<muda::MenuEvent> for App {
         if !self.restore_tabs.is_empty() {
             let restored: Vec<Tab> = self.restore_tabs.iter().map(Tab::restored).collect();
             self.tabs = restored;
-            self.active = self.restore_active.min(self.tabs.len().saturating_sub(1));
+            self.set_active_tab(self.restore_active.min(self.tabs.len().saturating_sub(1)));
             if let Some(saved_split) = self.restore_split {
-                let split = SplitPanes {
-                    left: saved_split.left,
-                    right: saved_split.right,
-                    focus_right: saved_split.focus_right,
-                };
-                // Keep the split invariant: `active` is the
-                // focused pane's tab.
-                self.active = split.focused();
-                self.split = Some(split);
+                let n = self.tabs.len();
+                if saved_split.left < n
+                    && saved_split.right < n
+                    && saved_split.left != saved_split.right
+                {
+                    let lid = self.alloc_pane_id();
+                    let rid = self.alloc_pane_id();
+                    self.panes = vec![vec![
+                        Pane::new(lid, saved_split.left),
+                        Pane::new(rid, saved_split.right),
+                    ]];
+                    self.pane_focus = if saved_split.focus_right {
+                        (0, 1)
+                    } else {
+                        (0, 0)
+                    };
+                    self.set_active_tab(self.focused_pane().tab);
+                }
             }
             self.restore_tabs = Vec::new();
         } else {
@@ -9699,7 +10990,7 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                         });
                     if over_chrome {
                         self.hover.hide();
-                    } else if let Some((tab_idx, ch)) =
+                    } else if let Some((_, tab_idx, ch)) =
                         self.char_at_point_pane(position.x, position.y)
                     {
                         let word = self.tabs.get(tab_idx).and_then(|t| {
@@ -9742,10 +11033,11 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                         }
                     }
                 } else if self.mouse_down {
-                    let drag_tab = self.drag_tab.unwrap_or(self.active);
+                    let drag_tab = self.drag_tab.unwrap_or(self.active_idx());
+                    let drag_pane = self.drag_pane.unwrap_or_else(|| self.focused_pane_id());
                     if let (Some(anchor), Some(hit)) = (
                         self.drag_anchor,
-                        self.char_at_point_for_tab(drag_tab, position.x, position.y),
+                        self.char_at_point_in_pane(drag_pane, position.x, position.y),
                     ) {
                         if let Some(tab) = self.tabs.get_mut(drag_tab) {
                             tab.editor.set_selection(Selection::new(anchor, hit));
@@ -9769,6 +11061,7 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                             self.mouse_down = false;
                             self.drag_anchor = None;
                             self.drag_tab = None;
+                            self.drag_pane = None;
                             self.column_drag = None;
                             self.minimap_drag = false;
                         }
@@ -9814,23 +11107,10 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                     self.sidebar.scroll_by(-dy_px, area_h, line_h, count);
                 } else {
                     // Scroll the pane under the pointer; outside
-                    // both pane rects, the focused pane.
-                    let in_rect = |rect: Option<(f32, f32, f32, f32)>| {
-                        rect.is_some_and(|(rx, ry, rw, rh)| {
-                            mx >= rx && mx < rx + rw && my >= ry && my < ry + rh
-                        })
-                    };
-                    let target_right = if self.split.is_some() && in_rect(self.right_pane_rect) {
-                        true
-                    } else if self.split.is_some() && in_rect(self.left_pane_rect) {
-                        false
-                    } else {
-                        self.focus_right_pane()
-                    };
-                    if target_right && self.split.is_some() {
-                        self.right_scroll_y = (self.right_scroll_y - dy_px).max(0.0);
-                    } else {
-                        self.scroll_y = (self.scroll_y - dy_px).max(0.0);
+                    // every pane rect, the focused pane.
+                    let pid = self.pane_at_point(mx as f64, my as f64);
+                    if let Some((r, c)) = self.pane_pos_of_id(pid) {
+                        self.panes[r][c].scroll_y = (self.panes[r][c].scroll_y - dy_px).max(0.0);
                     }
                 }
                 self.needs_redraw = true;
@@ -9894,6 +11174,37 @@ pub fn run_editor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_split_right_down_close_and_same_file() {
+        let mut app = App::new(vec![], crate::UiOptions::default());
+        // Single pane initially.
+        assert_eq!(app.pane_count(), 1);
+        assert_eq!(app.panes.len(), 1);
+        // Split right duplicates the focused tab into a new pane.
+        app.split_focused_pane(false);
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.panes[0].len(), 2);
+        assert_eq!(app.panes[0][0].tab, app.panes[0][1].tab);
+        assert_eq!(app.pane_focus, (0, 1));
+        // Split down makes a second row; focus follows.
+        app.split_focused_pane(true);
+        assert_eq!(app.panes.len(), 2);
+        assert_eq!(app.pane_count(), 3);
+        assert_eq!(app.pane_focus, (1, 0));
+        // Close focused pane: its row disappears.
+        app.close_focused_pane();
+        assert_eq!(app.panes.len(), 1);
+        assert_eq!(app.pane_count(), 2);
+        assert_eq!(app.pane_focus, (0, 0));
+        // Toggle split collapses to the focused pane only.
+        app.toggle_split();
+        assert_eq!(app.pane_count(), 1);
+        assert_eq!(app.panes[0][0].tab, app.active_idx());
+        // Close on the only pane is a no-op.
+        app.close_focused_pane();
+        assert_eq!(app.pane_count(), 1);
+    }
 
     #[test]
     fn byte_diff_describes_insert_replace_delete() {
@@ -10016,6 +11327,160 @@ mod tests {
         assert!(should_handle_named_key(&NamedKey::Enter));
         assert_eq!(key_kind_for_named(&NamedKey::Enter), KeyKind::Enter);
         assert_eq!(key_kind_for_named(&NamedKey::ArrowUp), KeyKind::ArrowUp);
+    }
+
+    #[test]
+    fn wrap_line_ranges_cases() {
+        // Fits: single segment.
+        assert_eq!(wrap_line_ranges("hello", 10, 4), vec![(0, 5)]);
+        assert_eq!(wrap_line_ranges("", 10, 4), vec![(0, 0)]);
+        // Greedy word break at the last space.
+        assert_eq!(wrap_line_ranges("aaa bbb ccc", 7, 4), vec![(0, 4), (4, 11)]);
+        // Overlong word hard-breaks at the column limit.
+        assert_eq!(
+            wrap_line_ranges("abcdefghij", 4, 4),
+            vec![(0, 4), (4, 8), (8, 10)]
+        );
+        // A space exactly at the boundary breaks after it.
+        assert_eq!(wrap_line_ranges("abcd efgh", 5, 4), vec![(0, 5), (5, 9)]);
+        // Tabs expand to tab stops (tab_size 4): "\txy" is 6 wide.
+        assert_eq!(wrap_line_ranges("\txy", 6, 4), vec![(0, 3)]);
+        assert_eq!(wrap_line_ranges("\txy zw", 6, 4), vec![(0, 3), (3, 6)]);
+    }
+
+    #[test]
+    fn display_rows_fold_and_wrap_cases() {
+        let lines = ["fn a() {", "x();", "y();", "}", "z();"];
+        // No folds, no wrap: identity rows.
+        let rows = display_rows(&lines, &[], 80, false, 4);
+        assert_eq!(rows.len(), 5);
+        assert!(
+            rows.iter()
+                .enumerate()
+                .all(|(i, r)| r.line == i && r.col_start == 0)
+        );
+        // Fold lines 0..=3: start row stays, interior hides.
+        let rows = display_rows(&lines, &[(0, 3)], 80, false, 4);
+        let got: Vec<(usize, usize, usize)> = rows
+            .iter()
+            .map(|r| (r.line, r.col_start, r.col_end))
+            .collect();
+        assert_eq!(got, vec![(0, 0, 8), (4, 0, 4)]);
+        // Nested fold inside a folded range stays hidden; when
+        // only the inner is folded the outer lines show.
+        let nested = ["a {", "b {", "c();", "}", "}"];
+        let rows = display_rows(&nested, &[(1, 3)], 80, false, 4);
+        let got: Vec<usize> = rows.iter().map(|r| r.line).collect();
+        assert_eq!(got, vec![0, 1, 4]);
+        // Wrap splits long lines into segments of one line.
+        let rows = display_rows(&["abcdefgh"], &[], 3, true, 4);
+        let got: Vec<(usize, usize, usize)> = rows
+            .iter()
+            .map(|r| (r.line, r.col_start, r.col_end))
+            .collect();
+        assert_eq!(got, vec![(0, 0, 3), (0, 3, 6), (0, 6, 8)]);
+        // visual_row_of: segment boundaries and folded carets.
+        assert_eq!(visual_row_of(&rows, 0, 2), 0);
+        assert_eq!(visual_row_of(&rows, 0, 3), 1);
+        assert_eq!(visual_row_of(&rows, 0, 8), 2);
+        let folded = display_rows(&lines, &[(0, 3)], 80, false, 4);
+        assert_eq!(visual_row_of(&folded, 2, 0), 0); // inside fold -> fold start row
+        assert_eq!(visual_row_of(&folded, 4, 1), 1);
+    }
+
+    #[test]
+    fn diff_changed_lines_cases() {
+        use std::collections::BTreeSet;
+        let set = |v: &[usize]| v.iter().copied().collect::<BTreeSet<_>>();
+        // Identical files: nothing changed.
+        assert_eq!(
+            diff_changed_lines(&["a", "b"], &["a", "b"]),
+            (set(&[]), set(&[]))
+        );
+        // Insertion on the right only.
+        assert_eq!(
+            diff_changed_lines(&["a", "c"], &["a", "b", "c"]),
+            (set(&[]), set(&[1]))
+        );
+        // Deletion on the left only.
+        assert_eq!(
+            diff_changed_lines(&["a", "b", "c"], &["a", "c"]),
+            (set(&[1]), set(&[]))
+        );
+        // A changed line shows on both sides.
+        assert_eq!(
+            diff_changed_lines(&["a", "x"], &["a", "y"]),
+            (set(&[1]), set(&[1]))
+        );
+        // Empty sides.
+        assert_eq!(diff_changed_lines(&[], &["a"]), (set(&[]), set(&[0])));
+        assert_eq!(diff_changed_lines(&["a"], &[]), (set(&[0]), set(&[])));
+        assert_eq!(diff_changed_lines(&[], &[]), (set(&[]), set(&[])));
+        // Repeated lines align by LCS, not greedily.
+        assert_eq!(
+            diff_changed_lines(&["a", "a", "b"], &["a", "b", "b"]),
+            (set(&[1]), set(&[2]))
+        );
+    }
+
+    #[test]
+    fn convert_line_endings_cases() {
+        assert_eq!(convert_line_endings("a\nb\n", true), "a\r\nb\r\n");
+        assert_eq!(convert_line_endings("a\r\nb\r\n", false), "a\nb\n");
+        // Mixed endings and lone CR normalize to the target.
+        assert_eq!(
+            convert_line_endings("a\r\nb\nc\rd", true),
+            "a\r\nb\r\nc\r\nd"
+        );
+        assert_eq!(convert_line_endings("a\r\nb\nc\rd", false), "a\nb\nc\nd");
+        // No trailing newline stays without one; empty stays empty.
+        assert_eq!(convert_line_endings("a", true), "a");
+        assert_eq!(convert_line_endings("", true), "");
+        // Already-converted text is unchanged (idempotent).
+        assert_eq!(convert_line_endings("a\nb", false), "a\nb");
+    }
+
+    #[test]
+    fn looks_binary_cases() {
+        assert!(looks_binary(b"PK\x03\x04\x00binary"));
+        assert!(!looks_binary(b"plain text\nwith lines\n"));
+        assert!(!looks_binary(&[]));
+        // NUL beyond the 8 KiB sample does not count.
+        let mut big = vec![b'a'; 9000];
+        big.push(0);
+        assert!(!looks_binary(&big));
+    }
+
+    #[test]
+    fn reindent_levels_brace_and_python_cases() {
+        // Brace languages: nesting, leading-closer dedent.
+        let brace = [
+            "fn main() {",
+            "if x {",
+            "work();",
+            "}",
+            "other();",
+            "}",
+            "after();",
+        ];
+        assert_eq!(reindent_levels(&brace, false), vec![0, 1, 2, 1, 1, 0, 0]);
+        // Brackets in strings and comments do not count.
+        let tricky = [
+            "let s = \"}\";",
+            "// { comment",
+            "let t = '{';",
+            "/* } */ f();",
+            "g();",
+        ];
+        assert_eq!(reindent_levels(&tricky, false), vec![0, 0, 0, 0, 0]);
+        // Unbalanced closers saturate at 0, never negative.
+        assert_eq!(reindent_levels(&["}", "x();"], false), vec![0, 0]);
+        // Python: `:` opens, elif/else/except dedent.
+        let py = ["if x:", "a()", "elif y:", "b()", "else:", "c()", "d()"];
+        assert_eq!(reindent_levels(&py, true), vec![0, 1, 0, 1, 0, 1, 1]);
+        // Nested Python blocks.
+        let nested = ["def f():", "if x:", "return 1", "return 2"];
+        assert_eq!(reindent_levels(&nested, true), vec![0, 1, 2, 2]);
     }
 
     #[test]

@@ -61,6 +61,8 @@ pub enum CompletionSource {
     ProjectIndex,
     /// A word already present in the current buffer.
     BufferWord,
+    /// A snippet trigger (accepting expands the snippet).
+    Snippet,
 }
 
 /// One autocomplete candidate.
@@ -147,7 +149,8 @@ fn symbol_candidate(sym: &IndexedSymbol, source: CompletionSource) -> Completion
 
 /// Builds ranked candidates for `prefix` (must be >= [`MIN_PREFIX`]
 /// chars; shorter returns empty). Pool priority: current-file
-/// symbols, index prefix matches, buffer words; de-duplicated by
+/// symbols, index prefix matches, snippet triggers, buffer
+/// words; de-duplicated by
 /// name keeping the highest-priority entry; ranked by
 /// [`fuzzy_rank`]; capped at [`MAX_VISIBLE`]. A candidate whose name
 /// already equals `prefix` is excluded (accepting it is a no-op).
@@ -159,6 +162,7 @@ pub fn build_candidates(
     current_symbols: &[IndexedSymbol],
     index: Option<&IndexSnapshot>,
     _current_path: Option<&Path>,
+    snippets: &[(String, String)],
 ) -> Vec<CompletionCandidate> {
     if prefix.chars().count() < MIN_PREFIX {
         return Vec::new();
@@ -183,6 +187,17 @@ pub fn build_candidates(
                 &mut pool,
             );
         }
+    }
+    for (trigger, _name) in snippets {
+        push(
+            CompletionCandidate {
+                name: trigger.clone(),
+                kind_label: "snippet".to_string(),
+                source: CompletionSource::Snippet,
+                definition: None,
+            },
+            &mut pool,
+        );
     }
     for word in collect_buffer_words(buffer_text, MAX_SCAN_CHARS, MAX_BUFFER_WORDS) {
         push(
@@ -392,7 +407,7 @@ mod tests {
             vec![],
         );
         let buffer = "renamed renders rendering render_count value";
-        let cands = build_candidates("ren", buffer, &current, Some(&index), None);
+        let cands = build_candidates("ren", buffer, &current, Some(&index), None, &[]);
         let names: Vec<&str> = cands.iter().map(|c| c.name.as_str()).collect();
         assert!(names.contains(&"render"), "{names:?}");
         assert!(names.contains(&"render_widget"), "{names:?}");
@@ -406,29 +421,52 @@ mod tests {
             PathBuf::from("a.rs")
         );
         // Index struct candidate carries its kind label + definition.
-        let cands2 = build_candidates("set", buffer, &[], Some(&index), None);
+        let cands2 = build_candidates("set", buffer, &[], Some(&index), None, &[]);
         let settings = cands2.iter().find(|c| c.name == "settings").unwrap();
         assert_eq!(settings.kind_label, "struct");
         assert_eq!(settings.source, CompletionSource::ProjectIndex);
         assert!(settings.definition.is_some());
         // Buffer word candidates have no definition.
-        let words = build_candidates("val", "value value", &[], None, None);
+        let words = build_candidates("val", "value value", &[], None, None, &[]);
         assert_eq!(words[0].source, CompletionSource::BufferWord);
         assert!(words[0].definition.is_none());
         assert_eq!(words[0].kind_label, "word");
     }
 
     #[test]
+    fn snippet_candidates_rank_and_dedupe() {
+        let snippets = vec![
+            ("fn".to_string(), "Function".to_string()),
+            ("for".to_string(), "For Loop".to_string()),
+        ];
+        // Partial trigger matches as a snippet candidate first.
+        let cands = build_candidates("fo", "", &[], None, None, &snippets);
+        assert_eq!(cands[0].name, "for");
+        assert_eq!(cands[0].kind_label, "snippet");
+        assert_eq!(cands[0].source, CompletionSource::Snippet);
+        // A buffer word equal to a trigger does not shadow the
+        // snippet (de-duplicated by name, snippet inserted first).
+        let cands = build_candidates("fo", "for fork", &[], None, None, &snippets);
+        let fors: Vec<&CompletionCandidate> = cands.iter().filter(|c| c.name == "for").collect();
+        assert_eq!(fors.len(), 1);
+        assert_eq!(fors[0].source, CompletionSource::Snippet);
+        // Fully typed trigger is excluded (exact-prefix rule),
+        // so Tab expansion takes over from there.
+        let cands = build_candidates("for", "", &[], None, None, &snippets);
+        assert!(cands.iter().all(|c| c.name != "for"));
+    }
+
+    #[test]
     fn candidates_min_prefix_exact_and_cap() {
         // Below minimum prefix: nothing.
-        assert!(build_candidates("r", "render", &[], None, None).is_empty());
+        assert!(build_candidates("r", "render", &[], None, None, &[]).is_empty());
         // Exact prefix name is excluded (accept would be a no-op).
         let current = vec![sym("render", SymbolKind::Function, "a.rs")];
-        let cands = build_candidates("render", "", &current, None, None);
+        let cands = build_candidates("render", "", &current, None, None, &[]);
         assert!(cands.iter().all(|c| c.name != "render"));
         // At most MAX_VISIBLE rows.
         let buffer: String = (0..40).map(|i| format!("alpha{i} ")).collect();
-        let cands = build_candidates("alp", &buffer, &[], None, None);
+        let cands = build_candidates("alp", &buffer, &[], None, None, &[]);
         assert!(cands.len() <= MAX_VISIBLE);
         assert_eq!(cands.len(), MAX_VISIBLE);
     }

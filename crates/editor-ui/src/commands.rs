@@ -60,6 +60,24 @@ pub enum CommandAction {
     MoveLineDown,
     /// Sort touched lines ascending.
     SortAscending,
+    /// Reindent the selection (or whole buffer) using bracket
+    /// depth (brace languages) or `:` blocks (Python).
+    Reindent,
+    /// Toggle folding of the range at the caret.
+    ToggleFold,
+    /// Fold every foldable range in the active buffer.
+    FoldAll,
+    /// Unfold every range in the active buffer.
+    UnfoldAll,
+    /// Toggle soft word wrap in all panes.
+    ToggleWordWrap,
+    /// Convert all line endings in the active buffer to LF.
+    ConvertToLf,
+    /// Convert all line endings in the active buffer to CRLF.
+    ConvertToCrlf,
+    /// Pick two files and compare them side-by-side with
+    /// line-level diff shading.
+    CompareFiles,
     /// Sort touched lines descending.
     SortDescending,
     /// Uppercase the selections.
@@ -102,6 +120,12 @@ pub enum CommandAction {
     ToggleSidebar,
     /// Toggle the vertical split pane (`Cmd+Alt+Backslash`).
     ToggleSplit,
+    /// Split the focused pane right, duplicating its tab.
+    SplitPaneRight,
+    /// Split the focused pane down, duplicating its tab.
+    SplitPaneDown,
+    /// Close the focused pane (no-op when it is the only pane).
+    ClosePane,
     /// Open the snippet picker to insert a snippet at the caret.
     InsertSnippet,
     /// Start recording a macro (`Cmd+Shift+M` toggles too).
@@ -291,6 +315,46 @@ pub const COMMANDS: &[Command] = &[
         action: CommandAction::SortAscending,
     },
     Command {
+        id: "editor.reindent",
+        name: "Reindent",
+        action: CommandAction::Reindent,
+    },
+    Command {
+        id: "editor.toggle_fold",
+        name: "Toggle Fold",
+        action: CommandAction::ToggleFold,
+    },
+    Command {
+        id: "editor.fold_all",
+        name: "Fold All",
+        action: CommandAction::FoldAll,
+    },
+    Command {
+        id: "editor.unfold_all",
+        name: "Unfold All",
+        action: CommandAction::UnfoldAll,
+    },
+    Command {
+        id: "editor.toggle_word_wrap",
+        name: "Toggle Word Wrap",
+        action: CommandAction::ToggleWordWrap,
+    },
+    Command {
+        id: "editor.convert_to_lf",
+        name: "Convert Line Endings to LF",
+        action: CommandAction::ConvertToLf,
+    },
+    Command {
+        id: "editor.convert_to_crlf",
+        name: "Convert Line Endings to CRLF",
+        action: CommandAction::ConvertToCrlf,
+    },
+    Command {
+        id: "editor.compare_files",
+        name: "Compare Two Files...",
+        action: CommandAction::CompareFiles,
+    },
+    Command {
         id: "editor.sort_descending",
         name: "Sort Lines Descending",
         action: CommandAction::SortDescending,
@@ -389,6 +453,21 @@ pub const COMMANDS: &[Command] = &[
         id: "editor.toggle_split",
         name: "Toggle Split Editor",
         action: CommandAction::ToggleSplit,
+    },
+    Command {
+        id: "editor.split_pane_right",
+        name: "Split Pane Right",
+        action: CommandAction::SplitPaneRight,
+    },
+    Command {
+        id: "editor.split_pane_down",
+        name: "Split Pane Down",
+        action: CommandAction::SplitPaneDown,
+    },
+    Command {
+        id: "editor.close_pane",
+        name: "Close Pane",
+        action: CommandAction::ClosePane,
     },
     Command {
         id: "editor.insert_snippet",

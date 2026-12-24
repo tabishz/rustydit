@@ -492,72 +492,36 @@ impl SidebarState {
 }
 
 // ---------------------------------------------------------------------
-// Split panes (single vertical split, two distinct tabs)
+// Split panes (grid of panes: rows of equal-width columns)
 // ---------------------------------------------------------------------
 
-/// State of the one supported split: a vertical divider with the
-/// tab `left` on the left pane and a *different* tab `right` on
-/// the right pane. Same-file clones are deliberately not supported
-/// (see app.rs documentation); `left != right` is an invariant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SplitPanes {
-    pub left: usize,
-    pub right: usize,
-    pub focus_right: bool,
+/// One pane in the split grid: shows a tab with its own
+/// scroll position. The same tab may appear in several panes
+/// (same-file side-by-side); panes are addressed by `id`.
+#[derive(Debug, Clone, Copy)]
+pub struct Pane {
+    /// Stable identity across focus/draw/hit-test routing.
+    pub id: u64,
+    /// Tab index shown in this pane.
+    pub tab: usize,
+    /// Vertical scroll offset (physical px).
+    pub scroll_y: f32,
 }
 
-impl SplitPanes {
-    pub fn new(left: usize, right: usize) -> Self {
+impl Pane {
+    pub fn new(id: u64, tab: usize) -> Self {
         Self {
-            left,
-            right,
-            focus_right: false,
+            id,
+            tab,
+            scroll_y: 0.0,
         }
     }
+}
 
-    /// Tab index of the focused pane.
-    pub fn focused(&self) -> usize {
-        if self.focus_right {
-            self.right
-        } else {
-            self.left
-        }
-    }
-
-    /// Tab index of the unfocused pane.
-    pub fn other(&self) -> usize {
-        if self.focus_right {
-            self.left
-        } else {
-            self.right
-        }
-    }
-
-    /// Whether `tab` is shown in the focused pane.
-    pub fn is_focused_tab(&self, tab: usize) -> bool {
-        self.focused() == tab
-    }
-
-    /// Whether `tab` is shown in the other pane.
-    pub fn is_other_tab(&self, tab: usize) -> bool {
-        self.other() == tab
-    }
-
-    /// Records that the focused pane now shows `tab` (tab switch or
-    /// file open routed to the focused pane).
-    pub fn set_focused_tab(&mut self, tab: usize) {
-        if self.focus_right {
-            self.right = tab;
-        } else {
-            self.left = tab;
-        }
-    }
-
-    /// True when `Cmd+Alt+Backslash` (no Ctrl; Shift not required)
-    /// is pressed.
-    pub fn is_split_toggle_chord(chord: &KeyChord) -> bool {
-        chord.cmd && chord.alt && !chord.ctrl && !chord.shift && chord.key == KeyKind::Backslash
-    }
+/// True when `Cmd+Alt+Backslash` (no Ctrl; Shift not required)
+/// is pressed — toggles the vertical split.
+pub fn is_split_toggle_chord(chord: &KeyChord) -> bool {
+    chord.cmd && chord.alt && !chord.ctrl && !chord.shift && chord.key == KeyKind::Backslash
 }
 
 /// Picks the tab shown on the right when a split opens showing
@@ -574,38 +538,6 @@ pub fn other_tab_choice(tab_count: usize, current: usize) -> Option<usize> {
         return Some(next);
     }
     (0..tab_count).find(|&i| i != current)
-}
-
-/// Remaps split pane tab indices after the tab at `closed` was
-/// removed from a list that now has `tab_count_after` tabs.
-/// `active_after` is the (already remapped) active tab. Returns
-/// `None` when the split can no longer show two distinct tabs.
-pub fn remap_after_close(
-    split: SplitPanes,
-    closed: usize,
-    tab_count_after: usize,
-    active_after: usize,
-) -> Option<SplitPanes> {
-    fn remap(idx: usize, closed: usize, after: usize, active: usize) -> usize {
-        if idx == closed {
-            active
-        } else if idx > closed {
-            idx - 1
-        } else {
-            let _ = after;
-            idx
-        }
-    }
-    let left = remap(split.left, closed, tab_count_after, active_after);
-    let right = remap(split.right, closed, tab_count_after, active_after);
-    if tab_count_after < 2 || left == right {
-        return None;
-    }
-    Some(SplitPanes {
-        left,
-        right,
-        focus_right: split.focus_right,
-    })
 }
 
 #[cfg(test)]
@@ -1007,18 +939,16 @@ mod tests {
             key: KeyKind::Backslash,
             ..Default::default()
         };
-        assert!(SplitPanes::is_split_toggle_chord(&good));
+        assert!(is_split_toggle_chord(&good));
         // Plain backslash (typing), Cmd only, and Ctrl variants: no.
-        assert!(!SplitPanes::is_split_toggle_chord(&KeyChord::new(
-            KeyKind::Backslash
-        )));
-        assert!(!SplitPanes::is_split_toggle_chord(&good.with_alt_clear()));
+        assert!(!is_split_toggle_chord(&KeyChord::new(KeyKind::Backslash)));
+        assert!(!is_split_toggle_chord(&good.with_alt_clear()));
         let mut ctrl = good;
         ctrl.ctrl = true;
-        assert!(!SplitPanes::is_split_toggle_chord(&ctrl));
+        assert!(!is_split_toggle_chord(&ctrl));
         let mut shift = good;
         shift.shift = true;
-        assert!(!SplitPanes::is_split_toggle_chord(&shift));
+        assert!(!is_split_toggle_chord(&shift));
     }
 
     #[test]
@@ -1030,57 +960,6 @@ mod tests {
         assert_eq!(other_tab_choice(3, 1), Some(2));
         // Last tab active: wraps to the first distinct tab.
         assert_eq!(other_tab_choice(3, 2), Some(0));
-    }
-
-    #[test]
-    fn split_remap_after_close_keeps_distinct_panes() {
-        let split = SplitPanes {
-            left: 0,
-            right: 2,
-            focus_right: true,
-        };
-        // Close tab 1 (unshown): right shifts 2 -> 1, focus kept.
-        let out = remap_after_close(split, 1, 2, 2 - 1).unwrap();
-        assert_eq!(
-            out,
-            SplitPanes {
-                left: 0,
-                right: 1,
-                focus_right: true
-            }
-        );
-        // Close the right tab itself: the right pane takes the
-        // active tab (0), which collides with the left pane, so
-        // the split ends rather than duplicating a tab.
-        assert_eq!(remap_after_close(split, 2, 2, 0), None);
-    }
-
-    #[test]
-    fn split_remap_ends_when_panes_collide_or_too_few_tabs() {
-        let split = SplitPanes::new(0, 1);
-        // Closing tab 1 (right) leaves active 0; remapped right = 0
-        // == left -> no split.
-        assert_eq!(remap_after_close(split, 1, 1, 0), None);
-        assert_eq!(remap_after_close(split, 1, 2, 0), None);
-        // Closing an unshown middle tab keeps both panes distinct.
-        let split = SplitPanes::new(0, 2);
-        let out = remap_after_close(split, 1, 2, 0).unwrap();
-        assert_eq!((out.left, out.right), (0, 1));
-    }
-
-    #[test]
-    fn focused_pane_helpers() {
-        let mut split = SplitPanes::new(0, 1);
-        assert_eq!(split.focused(), 0);
-        assert_eq!(split.other(), 1);
-        split.focus_right = true;
-        assert_eq!(split.focused(), 1);
-        assert!(split.is_focused_tab(1));
-        assert!(split.is_other_tab(0));
-        // Routing a tab switch to the focused (right) pane.
-        split.set_focused_tab(2);
-        assert_eq!(split.right, 2);
-        assert_eq!(split.left, 0);
     }
 
     #[test]
