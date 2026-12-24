@@ -1,0 +1,9 @@
+[package]
+name = "editor-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ropey = "1.6"
+fancy-regex = "0.22"

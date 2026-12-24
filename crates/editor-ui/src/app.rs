@@ -1,0 +1,8476 @@
+//! winit application: window/event loop, tabs, keyboard/mouse/IME
+//! handling, syntax refresh, and per-frame quad building (only the
+//! visible lines are shaped — viewport culling).
+//!
+//! Threading note (PLAN.md): parsing ideally runs off the UI thread.
+//! Phase 1 keeps a single `SyntaxEngine` on the UI thread and reparses
+//! incrementally on each edit (byte-diff -> `SyntaxEngine::edit`); the
+//! parse is synchronous but incremental, so typing stays responsive
+//! for ordinary files. Moving it to a worker is deferred.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use cosmic_text::{
+    Attrs, Buffer, Color, Family, FontSystem, Metrics, PhysicalGlyph, Renderer, Shaping,
+    SwashCache, SwashContent, Wrap,
+};
+use editor_core::{CommentTokens, Editor, Movement, Selection, SelectionSet};
+use editor_syntax::{HighlightSpan, LanguageId, ParsedDocument, SyntaxEngine};
+use winit::application::ApplicationHandler;
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
+
+use crate::commands::{CommandAction, command_by_id, filter_commands};
+use crate::completion::{CompletionState, build_candidates, word_prefix_at};
+use crate::findfiles::{
+    DisplayRow, FileMatch, FindFilesAction, FindFilesClick, FindFilesFocus, FindFilesState,
+    ReplaceResults, SearchResults, spawn_replace, spawn_search,
+};
+use crate::gitstatus::{GitFileStatus, GitInfo, query_git};
+use crate::goto::{
+    GotoContext, GotoMode, GotoTarget, PickerAction, PickerItem, PickerKind, PickerState,
+    SymbolRef, WorkspaceSymbol, build_goto_candidates, language_name, language_picker_items,
+    parse_goto_query, word_candidates, workspace_root_for_paths,
+};
+use crate::index::{
+    HoverTracker, IndexHandle, IndexedSymbol, ReferenceHit, build_hover_popup,
+    collect_references_in_text, definition_context, definition_matches, line_of_byte,
+    spawn_reference_search,
+};
+use crate::jsonfmt::{prettify_json, prettify_json_document};
+use crate::keybindings::KeyBindings;
+use crate::macros::{Macro, MacroRecorder, MacroStep};
+use crate::overlay::{
+    BarClickTarget, ChordStep, ChordTracker, FindBarState, FindFocus, KeyChord, KeyKind,
+    OverlayAction, split_selections_into_lines,
+};
+use crate::panels::{
+    MAX_SIDEBAR_ENTRIES, MINIMAP_MAX_ROW_H, MINIMAP_MIN_ROW_H, MINIMAP_W_LOGICAL, NO_FOLDER_TEXT,
+    SIDEBAR_W_LOGICAL, SidebarEntry, SidebarState, SplitPanes, build_sidebar_entries,
+    collect_listing, line_at_minimap_y, line_char_lens, minimap_bars, minimap_visible,
+    other_tab_choice, remap_after_close, scroll_to_center_line, viewport_indicator,
+};
+#[cfg(feature = "python")]
+use crate::pybridge::{BridgeState, PythonConsoleState};
+use crate::render::{Atlas, Gpu, Quads};
+use crate::session::{LiveSession, LiveSplit, LiveTab};
+use crate::snippets::{Snippet, SnippetSession};
+use crate::spell::{Dictionary, Misspelling};
+use crate::theme::{Theme, resolve_theme, rgba};
+
+/// Line height per point of font size: the historical 19pt line
+/// height at the 13.5pt default font, scaled proportionally when
+/// `UiOptions.font_size` changes the layout font.
+const LINE_HEIGHT_RATIO: f32 = 19.0 / 13.5;
+/// Debounce for live-session writes: after the last detected
+/// change, wait this long before writing `session.json` (quit
+/// always writes immediately).
+const SESSION_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Logical tab-bar height.
+const TAB_BAR_H: f32 = 30.0;
+/// Padding inside the text area, logical points.
+const TEXT_PADDING: f32 = 8.0;
+/// Picker rows rendered at once (the candidate list is capped at
+/// `goto::MAX_RESULTS`; the window follows the selection).
+const PICKER_RENDERED: usize = 12;
+/// Find-in-Files result rows rendered at once (headers + matches).
+const FIND_FILES_RENDERED: usize = 12;
+/// Fixed Find-in-Files panel rows above the results (find, replace,
+/// include/exclude, hints).
+const FIND_FILES_FIXED_ROWS: f32 = 4.0;
+/// Background-poll cadence while the index builds / a reference
+/// search runs (wakeup via `about_to_wait` control flow).
+const BACKGROUND_POLL_MS: u64 = 50;
+/// Sidebar walk cap (dirs + files collected before tree building).
+const MAX_SIDEBAR_LISTING: usize = 20_000;
+/// Logical window width below which the sidebar is squeezed to
+/// half the window so the text area stays usable.
+const MIN_WINDOW_LOGICAL_FOR_SIDEBAR: f32 = 480.0;
+
+/// Clickable parts of the rendered picker (hit-tested by App).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerHit {
+    Input,
+    Row(usize),
+}
+
+/// One open buffer: an `Editor` plus its syntax state.
+struct Tab {
+    path: Option<PathBuf>,
+    editor: Editor,
+    language: LanguageId,
+    parsed: Option<ParsedDocument>,
+    spans: Vec<HighlightSpan>,
+    /// Misspellings from the last spellcheck pass (empty when
+    /// spellcheck is off, has no dictionary, or the buffer is
+    /// over the size cap).
+    spell_misspellings: Vec<Misspelling>,
+}
+
+impl Tab {
+    fn new(path: Option<PathBuf>) -> Self {
+        let language = path
+            .as_deref()
+            .map_or(LanguageId::PlainText, LanguageId::from_path);
+        let text = match &path {
+            Some(p) => match std::fs::read(p) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(e) => {
+                    eprintln!("editor-ui: could not open {}: {e}", p.display());
+                    String::new()
+                }
+            },
+            None => String::new(),
+        };
+        Self {
+            path,
+            editor: Editor::from_text(&text),
+            language,
+            parsed: None,
+            spans: Vec::new(),
+            spell_misspellings: Vec::new(),
+        }
+    }
+
+    /// A tab restored from the live session: file contents come
+    /// from disk, then saved dirty `contents` (when present and
+    /// different) are applied as one edit so the tab reads dirty
+    /// exactly like an unsaved buffer, and the caret is restored.
+    fn restored(saved: &LiveTab) -> Self {
+        let language = saved
+            .path
+            .as_deref()
+            .map_or(LanguageId::PlainText, LanguageId::from_path);
+        let disk_text = match &saved.path {
+            Some(p) => match std::fs::read(p) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(_) => String::new(),
+            },
+            None => String::new(),
+        };
+        let mut editor = Editor::from_text(&disk_text);
+        if let Some(contents) = &saved.contents {
+            if *contents != disk_text {
+                let len = disk_text.chars().count();
+                editor.apply_edits(vec![(0..len, contents.clone())], None);
+            }
+        }
+        editor.set_selection(Selection::caret(saved.caret));
+        Self {
+            path: saved.path.clone(),
+            editor,
+            language,
+            parsed: None,
+            spans: Vec::new(),
+            spell_misspellings: Vec::new(),
+        }
+    }
+
+    fn title(&self) -> String {
+        match &self.path {
+            Some(p) => p.file_name().map_or_else(
+                || p.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
+            None => "Untitled".to_string(),
+        }
+    }
+
+    /// Re-syncs the parse tree + highlight spans to `new_text`.
+    /// `old_text` is the text before the edit (for the incremental
+    /// byte-diff path); when it does not match the parsed source
+    /// (pass the current text, or `""` at tab creation) a full parse
+    /// of `new_text` happens instead.
+    fn sync_syntax_text(&mut self, engine: &mut SyntaxEngine, new_text: &str, old_text: &str) {
+        let parsed = match &mut self.parsed {
+            Some(doc) if doc.source() == old_text => {
+                let (start, old_end, replacement) = byte_diff(old_text, new_text);
+                engine.edit(doc, start, old_end, &replacement);
+                doc
+            }
+            _ => {
+                let doc = engine.parse(self.language, new_text);
+                self.spans = engine.highlight(&doc);
+                self.parsed = Some(doc);
+                return;
+            }
+        };
+        self.spans = engine.highlight(parsed);
+    }
+
+    /// Re-syncs syntax to the editor's current text, capturing that
+    /// text here. Prefer [`Tab::sync_syntax_text`] when the caller
+    /// already captured the post-edit text (the Phase 5 dedup:
+    /// `Editor::text()` on a ~1MB buffer costs several ms, and the
+    /// typing path was capturing it three times per edit).
+    fn sync_syntax(&mut self, engine: &mut SyntaxEngine, old_text: &str) {
+        let text = self.editor.text();
+        self.sync_syntax_text(engine, &text, old_text);
+    }
+}
+
+/// Byte range `(start, old_end, replacement)` turning `old` into `new`
+/// via their common prefix/suffix — the incremental edit shape
+/// editor-syntax needs.
+fn byte_diff(old: &str, new: &str) -> (usize, usize, String) {
+    let a = old.as_bytes();
+    let b = new.as_bytes();
+    let mut start = 0;
+    while start < a.len().min(b.len()) && a[start] == b[start] {
+        start += 1;
+    }
+    let mut suffix = 0;
+    while suffix < (a.len() - start).min(b.len() - start)
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    (
+        start,
+        a.len() - suffix,
+        new[start..b.len() - suffix].to_string(),
+    )
+}
+
+/// Native-menu ids for the File items added with Cmd+T / Cmd+N /
+/// Cmd+Shift+S support. The same constants feed the menu builder
+/// and [`menu_action_for_id`], so an accelerator can never be
+/// attached to an id that dispatch does not recognise.
+const MENU_NEW_TAB: &str = "menu.new_tab";
+const MENU_NEW_WINDOW: &str = "menu.new_window";
+const MENU_SAVE_AS: &str = "menu.save_as";
+
+/// Maps a native-menu id to the command it dispatches. Clipboard
+/// items (`menu.cut`/`copy`/`paste`), Quit, and unknown ids return
+/// `None` and are handled directly by `dispatch_menu_event`.
+fn menu_action_for_id(id: &str) -> Option<CommandAction> {
+    Some(match id {
+        MENU_NEW_TAB => CommandAction::NewTab,
+        MENU_NEW_WINDOW => CommandAction::NewWindow,
+        MENU_SAVE_AS => CommandAction::SaveAs,
+        "menu.save" => CommandAction::Save,
+        "menu.close_tab" => CommandAction::CloseTab,
+        "menu.undo" => CommandAction::Undo,
+        "menu.redo" => CommandAction::Redo,
+        "menu.find" => CommandAction::Find,
+        "menu.find_in_files" => CommandAction::FindInFiles,
+        "menu.toggle_sidebar" => CommandAction::ToggleSidebar,
+        "menu.toggle_split" => CommandAction::ToggleSplit,
+        "menu.goto_anything" => CommandAction::GotoAnything,
+        "menu.python_console" => CommandAction::PythonConsole,
+        _ => return None,
+    })
+}
+
+/// Whether an environment value marks a child window process.
+/// Any present value counts (`RUSTEDIT_CHILD_WINDOW=1` is what the
+/// spawner sets); only absence means "primary window".
+fn is_child_window_env(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some()
+}
+
+/// CLI arguments for a spawned child window: no file args (the
+/// child opens one untitled tab), plus `--config-dir <dir>` when
+/// the parent has a data dir so settings/keybindings still load.
+fn child_window_args(data_dir: Option<&Path>) -> Vec<std::ffi::OsString> {
+    let mut args = Vec::new();
+    if let Some(dir) = data_dir {
+        args.push(std::ffi::OsString::from("--config-dir"));
+        args.push(dir.as_os_str().to_os_string());
+    }
+    args
+}
+
+/// Spawns a new editor window as a separate process running `exe`
+/// with [`crate::CHILD_WINDOW_ENV`] set. The child handle is waited
+/// on a background thread so a finished child cannot linger as a
+/// zombie in this (long-lived) parent. Errors are returned for the
+/// caller to show as a status notice — never a panic.
+fn spawn_child_window(exe: &Path, data_dir: Option<&Path>) -> std::io::Result<std::process::Child> {
+    std::process::Command::new(exe)
+        .args(child_window_args(data_dir))
+        .env(crate::CHILD_WINDOW_ENV, "1")
+        .spawn()
+}
+
+/// Outcome of one save attempt, mapped to its status-bar notice by
+/// [`save_outcome_notice`]. Every save path ends in one of these —
+/// a save must never fail (or succeed) silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SaveOutcome {
+    /// Written to this path.
+    Saved(PathBuf),
+    /// The save dialog was cancelled; the buffer is untouched.
+    Cancelled,
+    /// Writing failed: `(path, io error message)`.
+    Failed(PathBuf, String),
+}
+
+/// File-name display for notices: the final path component, or the
+/// whole path when there is none.
+fn save_display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// The status-bar notice for a [`SaveOutcome`].
+fn save_outcome_notice(outcome: &SaveOutcome) -> String {
+    match outcome {
+        SaveOutcome::Saved(path) => format!("Saved {}", save_display_name(path)),
+        SaveOutcome::Cancelled => "Save cancelled".to_string(),
+        SaveOutcome::Failed(path, err) => {
+            format!("Could not save {}: {err}", save_display_name(path))
+        }
+    }
+}
+
+/// Hitbox of the status-bar language name: `(x, y, w, h)` in
+/// physical px. The status text starts at `pad`; the language name
+/// follows `prefix` (e.g. `"Ln 3, Col 5    "`), monospace at
+/// `char_width` per char. Pure so the layout math is unit-tested.
+fn status_language_rect(
+    pad: f32,
+    char_width: f32,
+    prefix: &str,
+    name: &str,
+    y: f32,
+    h: f32,
+) -> (f32, f32, f32, f32) {
+    let x = pad + prefix.chars().count() as f32 * char_width;
+    let w = name.chars().count() as f32 * char_width + pad * 0.5;
+    (x, y, w, h)
+}
+
+/// Comment tokens for `Cmd+/` (JSON has no comment syntax).
+fn comment_tokens(language: LanguageId) -> Option<CommentTokens> {
+    match language {
+        LanguageId::Rust
+        | LanguageId::TypeScript
+        | LanguageId::Tsx
+        | LanguageId::C
+        | LanguageId::Cpp
+        | LanguageId::Go
+        | LanguageId::Java
+        | LanguageId::CSharp
+        | LanguageId::Groovy
+        | LanguageId::Php => Some(CommentTokens::line_and_block("//", "/*", "*/")),
+        LanguageId::Sql => Some(CommentTokens::line_and_block("--", "/*", "*/")),
+        LanguageId::Lua => Some(CommentTokens::line_and_block("--", "--[[", "]]")),
+        LanguageId::Python
+        | LanguageId::Yaml
+        | LanguageId::Toml
+        | LanguageId::Bash
+        | LanguageId::PowerShell => Some(CommentTokens::line("#")),
+        LanguageId::Ini => Some(CommentTokens::line(";")),
+        LanguageId::Html | LanguageId::Markdown => Some(CommentTokens::block("<!--", "-->")),
+        LanguageId::Css => Some(CommentTokens::block("/*", "*/")),
+        LanguageId::Json | LanguageId::PlainText => None,
+    }
+}
+
+/// If the caret at `caret` touches a bracket char (just before or just
+/// at the caret), returns both char indices of the matching pair.
+fn matching_bracket(chars: &[char], caret: usize) -> Option<(usize, usize)> {
+    let close_of = |c: char| match c {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        other => other,
+    };
+    let open_of = |c: char| match c {
+        ')' => '(',
+        ']' => '[',
+        '}' => '{',
+        other => other,
+    };
+    let pair = |c: char| -> Option<(char, char, bool)> {
+        // (open, close, is_open)
+        match c {
+            '(' | '[' | '{' => Some((c, close_of(c), true)),
+            ')' | ']' | '}' => Some((open_of(c), c, false)),
+            _ => None,
+        }
+    };
+    for idx in [caret.checked_sub(1), Some(caret)] {
+        let Some(idx) = idx else { continue };
+        let Some(&c) = chars.get(idx) else {
+            continue;
+        };
+        let Some((open, close, is_open)) = pair(c) else {
+            continue;
+        };
+        if is_open {
+            let mut depth = 0usize;
+            for (j, &other) in chars.iter().enumerate().skip(idx + 1) {
+                if other == open {
+                    depth += 1;
+                } else if other == close {
+                    if depth == 0 {
+                        return Some((idx, j));
+                    }
+                    depth -= 1;
+                }
+            }
+        } else {
+            let mut depth = 0usize;
+            for j in (0..idx).rev() {
+                let other = chars[j];
+                if other == close {
+                    depth += 1;
+                } else if other == open {
+                    if depth == 0 {
+                        return Some((j, idx));
+                    }
+                    depth -= 1;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Char-range deletions removing trailing spaces/tabs on every line
+/// (the save pipeline's trim step, as one `Editor::apply_edits` batch).
+fn trailing_whitespace_edits(editor: &Editor) -> Vec<(std::ops::Range<usize>, String)> {
+    let buffer = editor.buffer();
+    let mut edits = Vec::new();
+    for line in 0..buffer.len_lines() {
+        let content = buffer.line_content(line);
+        let trimmed_len = content.trim_end_matches([' ', '\t']).chars().count();
+        let start = buffer.line_to_char(line);
+        if trimmed_len < content.chars().count() {
+            edits.push((
+                start + trimmed_len..start + content.chars().count(),
+                String::new(),
+            ));
+        }
+    }
+    edits
+}
+
+/// Splits `line_text` into coloured segments using the highlight spans
+/// overlapping it. `line_byte_start` is the byte offset of the line in
+/// the whole document (spans use document byte offsets).
+fn line_segments(
+    line_text: &str,
+    line_byte_start: usize,
+    spans: &[HighlightSpan],
+    theme: &Theme,
+) -> Vec<(String, Color)> {
+    let line_end = line_byte_start + line_text.len();
+    let mut points: Vec<usize> = vec![0, line_text.len()];
+    let mut covering: Vec<&HighlightSpan> = Vec::new();
+    for span in spans {
+        if span.end <= line_byte_start || span.start >= line_end {
+            continue;
+        }
+        covering.push(span);
+        points.push(
+            span.start
+                .saturating_sub(line_byte_start)
+                .min(line_text.len()),
+        );
+        points.push(
+            span.end
+                .saturating_sub(line_byte_start)
+                .min(line_text.len()),
+        );
+    }
+    points.sort_unstable();
+    points.dedup();
+    let default = theme.foreground;
+    let mut out: Vec<(String, Color)> = Vec::new();
+    for window in points.windows(2) {
+        let (a, b) = (window[0], window[1]);
+        if a >= b {
+            continue;
+        }
+        let byte_at = line_byte_start + a;
+        let rgb = covering
+            .iter()
+            .find(|s| s.start <= byte_at && byte_at < s.end)
+            .map_or(default, |s| theme.scope_color(&s.scope));
+        out.push((
+            line_text[a..b].to_string(),
+            Color::rgb(rgb[0], rgb[1], rgb[2]),
+        ));
+    }
+    if out.is_empty() {
+        out.push((
+            String::new(),
+            Color::rgb(default[0], default[1], default[2]),
+        ));
+    }
+    out
+}
+
+/// One laid-out glyph's hitbox, relative to its line's text origin.
+#[derive(Debug, Clone, Copy)]
+struct GlyphBound {
+    start_byte: usize,
+    end_byte: usize,
+    x: f32,
+    w: f32,
+}
+
+/// Layout retained from the last frame for mouse hit-testing.
+#[derive(Debug, Clone)]
+struct LineInfo {
+    line_idx: usize,
+    top: f32,
+    height: f32,
+    origin_x: f32,
+    glyphs: Vec<GlyphBound>,
+    /// Char index of this line's first content char in the document.
+    line_start_char: usize,
+    /// Text actually shaped (committed line, or line+preedit splice).
+    display_text: String,
+    /// Byte range of spliced preedit text in `display_text`, if any.
+    preedit_range: Option<(usize, usize)>,
+}
+
+/// `Renderer` that rasterises each physical glyph through the swash
+/// cache into the atlas and emits a textured quad.
+struct GlyphRenderer<'a> {
+    font_system: &'a mut FontSystem,
+    cache: &'a mut SwashCache,
+    atlas: &'a mut Atlas,
+    quads: &'a mut Quads,
+    origin_x: f32,
+    origin_y: f32,
+}
+
+impl Renderer for GlyphRenderer<'_> {
+    fn rectangle(&mut self, _x: i32, _y: i32, _w: u32, _h: u32, _color: Color) {
+        // Buffer::render only emits glyphs; rectangles are drawn by
+        // the caller through Quads::rect.
+    }
+
+    fn glyph(&mut self, glyph: PhysicalGlyph, color: Color) {
+        let Some(image) = self.cache.get_image(self.font_system, glyph.cache_key) else {
+            return;
+        };
+        let placement = image.placement;
+        let (w, h) = (placement.width, placement.height);
+        if w == 0 || h == 0 {
+            return;
+        }
+        // Persistent atlas (Phase 5): a glyph rasterised in an
+        // earlier frame reuses its texels — no re-pack, no re-upload.
+        // The cache key covers font, size, subpixel bin, and weight,
+        // so a hit is an exact raster match.
+        let (ax, ay, gw, gh) = match self.atlas.glyph_entry(&glyph.cache_key) {
+            Some((x, y, ew, eh)) => (x, y, ew, eh),
+            None => {
+                let Some((x, y)) = self.atlas.pack(w, h) else {
+                    // Full: drop this glyph for this frame (Phase 1
+                    // behaviour) and reset at the next frame boundary
+                    // instead of invalidating quads already emitted.
+                    self.atlas.mark_full();
+                    return;
+                };
+                match image.content {
+                    SwashContent::Color if image.data.len() >= (w * h * 4) as usize => {
+                        self.atlas.put_color(x, y, w, h, &image.data);
+                    }
+                    SwashContent::SubpixelMask => {
+                        let alpha: Vec<u8> =
+                            image.data.chunks_exact(3).map(|triple| triple[1]).collect();
+                        self.atlas.put_mask(x, y, w, h, &alpha);
+                    }
+                    _ => {
+                        self.atlas.put_mask(x, y, w, h, &image.data);
+                    }
+                }
+                self.atlas.insert_glyph(glyph.cache_key, x, y, w, h);
+                (x, y, w, h)
+            }
+        };
+        // Colour-vs-mask is a property of the glyph (in the cache
+        // key), so a hit reuses the same content type as the miss
+        // path computed above.
+        let is_color = matches!(image.content, SwashContent::Color)
+            && image.data.len() >= (gw * gh * 4) as usize;
+        let (uv_min, uv_max) = self.atlas.uv_rect(ax, ay, gw, gh);
+        let quad_color = if is_color {
+            [1.0, 1.0, 1.0, 1.0]
+        } else {
+            let (r, g, b, a) = color.as_rgba_tuple();
+            [
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                f32::from(a) / 255.0,
+            ]
+        };
+        self.quads.textured(
+            self.origin_x + glyph.x as f32 + placement.left as f32,
+            self.origin_y + glyph.y as f32 - placement.top as f32,
+            w as f32,
+            h as f32,
+            uv_min,
+            uv_max,
+            quad_color,
+        );
+    }
+}
+
+/// Shapes one line of coloured segments at `(x, y_top)` into
+/// `quads`/`atlas`; optionally collects glyph hitboxes. Returns the
+/// laid-out width. `line_buffer` is reused across all lines of a
+/// frame (one shaping buffer, reset per line).
+#[allow(clippy::too_many_arguments)]
+fn draw_segments(
+    font_system: &mut FontSystem,
+    cache: &mut SwashCache,
+    line_buffer: &mut Buffer,
+    atlas: &mut Atlas,
+    quads: &mut Quads,
+    segments: &[(String, Color)],
+    default_attrs: &Attrs,
+    x: f32,
+    y_top: f32,
+    width: f32,
+    height: f32,
+    collect: Option<&mut Vec<GlyphBound>>,
+) -> f32 {
+    line_buffer.set_size(font_system, Some(width.max(1.0)), Some(height.max(1.0)));
+    let spans: Vec<(&str, Attrs)> = segments
+        .iter()
+        .map(|(text, color)| (text.as_str(), default_attrs.clone().color(*color)))
+        .collect();
+    line_buffer.set_rich_text(font_system, spans, default_attrs, Shaping::Advanced, None);
+    let mut laid_width = 0.0f32;
+    if let Some(bounds) = collect {
+        for run in line_buffer.layout_runs() {
+            laid_width = laid_width.max(run.line_w);
+            for glyph in run.glyphs {
+                bounds.push(GlyphBound {
+                    start_byte: glyph.start,
+                    end_byte: glyph.end,
+                    x: glyph.x,
+                    w: glyph.w,
+                });
+            }
+        }
+    } else {
+        for run in line_buffer.layout_runs() {
+            laid_width = laid_width.max(run.line_w);
+        }
+    }
+    let mut renderer = GlyphRenderer {
+        font_system,
+        cache,
+        atlas,
+        quads,
+        origin_x: x,
+        origin_y: y_top,
+    };
+    line_buffer.render(&mut renderer, Color::rgb(255, 255, 255));
+    laid_width
+}
+
+/// Shapes `segments` into `line_buffer` (no rendering yet), collecting
+/// glyph hitboxes into `bounds`. Split from rendering so selection /
+/// highlight rects can be queued before the glyphs that sit on them.
+#[allow(clippy::too_many_arguments)]
+fn shape_segments(
+    font_system: &mut FontSystem,
+    line_buffer: &mut Buffer,
+    segments: &[(String, Color)],
+    default_attrs: &Attrs,
+    width: f32,
+    height: f32,
+    bounds: &mut Vec<GlyphBound>,
+) -> f32 {
+    line_buffer.set_size(font_system, Some(width.max(1.0)), Some(height.max(1.0)));
+    let spans: Vec<(&str, Attrs)> = segments
+        .iter()
+        .map(|(text, color)| (text.as_str(), default_attrs.clone().color(*color)))
+        .collect();
+    line_buffer.set_rich_text(font_system, spans, default_attrs, Shaping::Advanced, None);
+    let mut laid_width = 0.0f32;
+    bounds.clear();
+    for run in line_buffer.layout_runs() {
+        laid_width = laid_width.max(run.line_w);
+        for glyph in run.glyphs {
+            bounds.push(GlyphBound {
+                start_byte: glyph.start,
+                end_byte: glyph.end,
+                x: glyph.x,
+                w: glyph.w,
+            });
+        }
+    }
+    laid_width
+}
+
+/// Renders the currently shaped `line_buffer` at `(x, y_top)`.
+fn render_shaped(
+    font_system: &mut FontSystem,
+    cache: &mut SwashCache,
+    line_buffer: &Buffer,
+    atlas: &mut Atlas,
+    quads: &mut Quads,
+    x: f32,
+    y_top: f32,
+) {
+    let mut renderer = GlyphRenderer {
+        font_system,
+        cache,
+        atlas,
+        quads,
+        origin_x: x,
+        origin_y: y_top,
+    };
+    line_buffer.render(&mut renderer, Color::rgb(255, 255, 255));
+}
+
+/// X offset (relative to line origin) of a byte index in a line, from
+/// laid-out glyph hitboxes. `byte == text_len` maps past the last glyph.
+fn x_for_byte(bounds: &[GlyphBound], byte: usize) -> f32 {
+    for b in bounds {
+        if byte < b.start_byte {
+            return b.x;
+        }
+        if byte < b.end_byte {
+            let span = (b.end_byte - b.start_byte).max(1) as f32;
+            return b.x + (byte - b.start_byte) as f32 / span * b.w;
+        }
+    }
+    bounds.last().map_or(0.0, |b| b.x + b.w)
+}
+
+/// Char index of `byte` in `text`, clamped to the char count.
+fn byte_to_char_in(text: &str, byte: usize) -> usize {
+    text[..byte.min(text.len())].chars().count()
+}
+
+/// Byte index of char `char_idx` in `text`, clamped.
+fn char_to_byte_in(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map_or(text.len(), |(byte, _)| byte)
+}
+
+/// The winit application state.
+struct App {
+    initial_paths: Vec<PathBuf>,
+    started: bool,
+    setup_error: Option<String>,
+    window: Option<std::sync::Arc<Window>>,
+    gpu: Option<Gpu>,
+    font_system: FontSystem,
+    swash: SwashCache,
+    syntax: SyntaxEngine,
+    atlas: Atlas,
+    theme: Theme,
+    menlo: bool,
+    tabs: Vec<Tab>,
+    active: usize,
+    scale: f64,
+    size_phys: (u32, u32),
+    char_width: f32,
+    scroll_y: f32,
+    modifiers: ModifiersState,
+    mouse_pos: (f64, f64),
+    mouse_down: bool,
+    drag_anchor: Option<usize>,
+    last_click: Option<(Instant, f64, f64)>,
+    last_click_count: usize,
+    internal_clipboard: String,
+    preedit: Option<String>,
+    clipboard: Option<arboard::Clipboard>,
+    line_infos: Vec<LineInfo>,
+    tab_rects: Vec<(f32, f32)>,
+    /// Hitbox of the status-bar language name from the last frame
+    /// `(x, y, w, h)` physical px; clicking it opens the language
+    /// picker. `None` in Zen / before the first frame.
+    status_language_rect: Option<(f32, f32, f32, f32)>,
+    text_top: f32,
+    text_height: f32,
+    origin_x: f32,
+    caret_px: Option<(f32, f32)>,
+    needs_redraw: bool,
+    find_bar: FindBarState,
+    /// Find in Files panel (`Cmd+Shift+F`; closed = no layout).
+    /// Mutually exclusive with the find bar and the picker.
+    find_files: FindFilesState,
+    /// In-flight worker search for the panel (polled, never joined).
+    ff_search_rx: Option<Receiver<SearchResults>>,
+    /// In-flight worker replace for the panel.
+    ff_replace_rx: Option<Receiver<ReplaceResults>>,
+    /// Hitboxes of the panel controls from the last frame:
+    /// (target, x, y, w, h) in physical pixels.
+    ff_rects: Vec<(FindFilesClick, f32, f32, f32, f32)>,
+    /// Hitboxes of the rendered result rows from the last frame.
+    ff_row_rects: Vec<(DisplayRow, f32, f32, f32, f32)>,
+    /// Visible-window starts of the four panel fields (click caret).
+    ff_find_window_start: usize,
+    ff_replace_window_start: usize,
+    ff_include_window_start: usize,
+    ff_exclude_window_start: usize,
+    /// Goto Anything / Command Palette picker (closed = no layout).
+    picker: PickerState,
+    /// Workspace root derived from the launch paths, if any.
+    workspace_root: Option<PathBuf>,
+    /// Workspace file snapshot published by the background index
+    /// worker (empty until the first snapshot lands).
+    workspace_files: Vec<PathBuf>,
+    workspace_walked: bool,
+    /// Background symbol index (worker thread); `None` without a
+    /// workspace root. Polled non-blockingly, never joined here.
+    index: Option<IndexHandle>,
+    /// Flattened index symbols for the `@` picker, rebuilt only
+    /// when the snapshot generation changes.
+    index_symbols_cache: Vec<WorkspaceSymbol>,
+    index_cache_generation: u64,
+    /// Hover dwell tracker (600ms) + visible definition popup.
+    hover: HoverTracker,
+    /// In-flight whole-workspace reference search, if any.
+    ref_rx: Option<Receiver<Vec<ReferenceHit>>>,
+    /// Matches in the active (possibly dirty) buffer found at
+    /// search spawn time; merged with the worker's disk hits.
+    ref_buffer_hits: Vec<ReferenceHit>,
+    /// Word of the in-flight reference search (Intel picker title).
+    ref_word: String,
+    /// Transient status-bar notice (index/def/ref feedback).
+    notice: Option<String>,
+    /// Autocomplete popup state (Phase 3; closed = no layout).
+    completion: CompletionState,
+    /// Hitboxes of rendered completion rows: (candidate idx, x, y, w, h).
+    completion_rects: Vec<(usize, f32, f32, f32, f32)>,
+    /// Editor revision right after an accept: suppresses the popup
+    /// refresh triggered by the accept edit itself (the next typed
+    /// char bumps the revision and re-enables completion).
+    completion_blocked_revision: Option<u64>,
+    /// Git branch + sidebar markers (Phase 3), refreshed
+    /// synchronously on sidebar open / tab switch.
+    git_info: GitInfo,
+    /// Canonical-path view of `git_info.statuses` (sidebar paths
+    /// come from the workspace walk and may differ by symlink /
+    /// relative form from git's absolutized paths).
+    git_canonical: std::collections::HashMap<PathBuf, GitFileStatus>,
+    /// Memoized `git_status_for` results (cleared on refresh) so
+    /// clean sidebar rows don't re-canonicalize on every frame.
+    git_lookup_cache: std::collections::HashMap<PathBuf, Option<GitFileStatus>>,
+    /// Hitboxes of the picker parts from the last frame.
+    picker_rects: Vec<(PickerHit, f32, f32, f32, f32)>,
+    /// Char index where the picker input's visible window starts.
+    picker_window_start: usize,
+    chord_tracker: ChordTracker,
+    /// Hitboxes of the find bar parts from the last frame:
+    /// (target, x, y, w, h) in physical pixels.
+    bar_rects: Vec<(BarClickTarget, f32, f32, f32, f32)>,
+    /// Char index where the find field's visible window starts.
+    find_window_start: usize,
+    /// Char index where the replace field's visible window starts.
+    replace_window_start: usize,
+    /// Sidebar state (open flag + scroll) and its walked tree.
+    sidebar: SidebarState,
+    sidebar_entries: Vec<SidebarEntry>,
+    sidebar_built: bool,
+    /// Hitboxes of visible sidebar rows: (entry idx, x, y, w, h).
+    sidebar_rects: Vec<(usize, f32, f32, f32, f32)>,
+    /// Sidebar region from the last frame (x, y, w, h); None when
+    /// the sidebar is hidden by width even if toggled open.
+    sidebar_rect: Option<(f32, f32, f32, f32)>,
+    /// Vertical split (two distinct tabs); None = single pane.
+    /// Invariant while split: `active` is the focused pane's tab.
+    split: Option<SplitPanes>,
+    /// Scroll offset (physical px) of the right pane.
+    right_scroll_y: f32,
+    /// Laid-out lines of the left/single and right panes from the
+    /// last frame (mouse hit-testing per pane).
+    right_line_infos: Vec<LineInfo>,
+    left_pane_rect: Option<(f32, f32, f32, f32)>,
+    right_pane_rect: Option<(f32, f32, f32, f32)>,
+    /// Minimap strip from the last frame (x, y, w, h); None when
+    /// hidden (window too narrow).
+    minimap_rect: Option<(f32, f32, f32, f32)>,
+    /// Sampling used to build the last minimap bars (click invert).
+    minimap_sampling: crate::panels::MinimapSampling,
+    /// Tab a text drag started in (drag continues in that pane).
+    drag_tab: Option<usize>,
+    /// A minimap drag is in progress (mouse held on the strip).
+    minimap_drag: bool,
+    /// Whether the theme setting is `"auto"` (follows the macOS
+    /// appearance via winit theme events).
+    theme_auto: bool,
+    /// The current theme setting name (as handed in via
+    /// `UiOptions`, then updated by the theme picker; persisted
+    /// to `settings.json` on every picker accept).
+    theme_name: String,
+    /// Logical font size in points from the options.
+    font_size: f32,
+    /// Data directory for `keybindings.json`/`session.json`/
+    /// `themes/`; `None` disables file-backed persistence.
+    data_dir: Option<PathBuf>,
+    /// This process is a child window (Cmd+N): skip live-session
+    /// restore and never write `session.json` (`write_session` and
+    /// the debounce poll both honour this).
+    child_window: bool,
+    /// User key bindings (`keybindings.json`), dispatched before
+    /// the built-in editor shortcuts.
+    keybindings: KeyBindings,
+    /// Snippets loaded at startup (built-ins + files); Tab
+    /// expansion and the Insert Snippet picker read this list.
+    snippets: Vec<Snippet>,
+    /// Active snippet tab-stop session (typing inside fields
+    /// adjusts it via the `edit_active` text diff; arrows, Esc,
+    /// clicks, tab switches, and overlays drop it).
+    snippet_session: Option<SnippetSession>,
+    /// Macro recorder state (captures at the `dispatch_command`
+    /// and `edit_active` choke points while active).
+    macro_recorder: MacroRecorder,
+    /// Steps of the last recorded/loaded macro available for
+    /// playback (empty = no macro).
+    macro_steps: Vec<MacroStep>,
+    /// Whether a macro playback loop is currently running
+    /// (capture is suspended and re-entrant Play is ignored).
+    macro_playing: bool,
+    /// Nesting depth of dispatch_command execution; text edits
+    /// made inside a dispatched command are captured as the
+    /// command step only, not also as text diffs.
+    macro_suppress: u32,
+    /// Recent-files list (shell seed merged with the session
+    /// file's list); kept fresh in every session snapshot.
+    recent_files: Vec<PathBuf>,
+    /// Session tabs to restore at startup (empty when CLI file
+    /// paths take precedence or no session exists).
+    restore_tabs: Vec<LiveTab>,
+    /// Active-tab index / split pair from the restored session.
+    restore_active: usize,
+    restore_split: Option<LiveSplit>,
+    /// Cheap change signature of the last session snapshot
+    /// written (or taken at startup); the debounce compares
+    /// against it in `about_to_wait`.
+    session_signature: Option<String>,
+    /// When the last session write happened (debounce clock).
+    session_last_write: Option<Instant>,
+    /// Native menu bar (muda), built once in `resumed()` and kept
+    /// alive for the app's lifetime; `None` until then.
+    menu: Option<muda::Menu>,
+    /// Distraction-Free (Zen) mode: chrome hidden, focused pane
+    /// centred (see `zen.rs`); the window is also borderless
+    /// fullscreen while on.
+    zen: bool,
+    /// Spell checking toggle (palette); off by default.
+    spell_enabled: bool,
+    /// Merged spellcheck dictionary, or `None` when no `.dic`
+    /// file was found (toggling on then only reports a notice).
+    spell_dict: Option<Dictionary>,
+    /// In-progress Option+drag column selection:
+    /// `(tab_idx, anchor_char)`.
+    column_drag: Option<(usize, usize)>,
+    /// Set once the first frame has been presented (timing log).
+    first_frame_logged: bool,
+    /// Suppresses picker character inserts leaked by the chord
+    /// that opened the picker (Phase 5; see `chordguard.rs`).
+    chord_guard: crate::chordguard::ChordGuard,
+    /// Embedded-Python console panel (Phase 5; `python` feature
+    /// only — without it the palette command shows a notice and
+    /// no panel state exists).
+    #[cfg(feature = "python")]
+    py_console: PythonConsoleState,
+    /// Panel rect (x, y, w, h) from the last frame; click target
+    /// for placing the console input caret.
+    #[cfg(feature = "python")]
+    py_console_rect: Option<(f32, f32, f32, f32)>,
+    /// Input-field rect + visible-window start from the last frame.
+    #[cfg(feature = "python")]
+    py_console_input_rect: Option<(f32, f32, f32, f32)>,
+    #[cfg(feature = "python")]
+    py_console_window_start: usize,
+}
+
+/// Loads the editor font system: a direct Menlo.ttc load into a
+/// fresh fontdb (no system scan) when Menlo is present and parses
+/// to a usable face; otherwise the full [`FontSystem::new`] system
+/// scan. Returns the system plus whether Menlo is in use (the
+/// layout code names the family explicitly when it is).
+fn load_font_system() -> (FontSystem, bool) {
+    let menlo_path = Path::new("/System/Library/Fonts/Menlo.ttc");
+    if let Ok(bytes) = std::fs::read(menlo_path) {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(bytes);
+        let menlo_ok = db
+            .query(&fontdb::Query {
+                families: &[fontdb::Family::Name("Menlo")],
+                stretch: fontdb::Stretch::Normal,
+                style: fontdb::Style::Normal,
+                weight: fontdb::Weight::NORMAL,
+            })
+            .is_some();
+        if menlo_ok {
+            db.set_monospace_family("Menlo");
+            let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
+            return (FontSystem::new_with_locale_and_db(locale, db), true);
+        }
+    }
+    (FontSystem::new(), menlo_path.exists())
+}
+
+impl App {
+    fn new(paths: Vec<PathBuf>, options: crate::UiOptions) -> Self {
+        let options = options.sanitized();
+        // Font load (Phase 5 measurement: the fontdb system scan
+        // inside FontSystem::new() dominated startup — ~130-180ms
+        // cold, ~13-21ms warm on the M4 — while a direct Menlo load
+        // is ~0ms). Try the direct Menlo-only load first and fall
+        // back to the full system scan only when Menlo is absent or
+        // yields no usable face. Trade-off of the direct path: the
+        // database holds only Menlo's faces, so glyphs outside
+        // Menlo (CJK, colour emoji, rare symbols) are skipped by
+        // the renderer instead of falling back to a system font.
+        let font_t = Instant::now();
+        let (font_system, menlo) = load_font_system();
+        crate::timing::duration("font_load", font_t.elapsed());
+        // Live session: restored only when no CLI file args were
+        // given (a directory arg still sets the workspace below
+        // and does not block restore). CLI files take precedence
+        // for tabs; the recent list is kept either way.
+        // Child window (Cmd+N process): no session restore and no
+        // session saving at all, so this process cannot clobber the
+        // primary window's session.json. Set via UiOptions by the
+        // shell and/or directly via the RUSTEDIT_CHILD_WINDOW env
+        // var the spawner sets — either route marks the process.
+        let child_window = options.child_window
+            || is_child_window_env(std::env::var_os(crate::CHILD_WINDOW_ENV).as_deref());
+        let live_session = if child_window {
+            LiveSession::default()
+        } else {
+            options
+                .data_dir
+                .as_deref()
+                .map_or_else(LiveSession::default, LiveSession::load)
+        };
+        let has_cli_files = paths.iter().any(|p| !p.is_dir());
+        let (restore_tabs, restore_active, restore_split) = if child_window || has_cli_files {
+            (Vec::new(), 0, None)
+        } else {
+            (
+                live_session.tabs.clone(),
+                live_session.active_index(),
+                live_session.valid_split(),
+            )
+        };
+        // Recent files: the shell seed wins order, then the
+        // session file's list, deduped and capped.
+        let mut recent_files: Vec<PathBuf> = Vec::new();
+        for path in options
+            .recent_files
+            .iter()
+            .chain(live_session.recent_files.iter())
+        {
+            if !recent_files.contains(path) {
+                recent_files.push(path.clone());
+            }
+        }
+        recent_files.truncate(crate::session::MAX_RECENT_FILES);
+        let root = workspace_root_for_paths(&paths).or_else(|| {
+            let restored_paths: Vec<PathBuf> =
+                restore_tabs.iter().filter_map(|t| t.path.clone()).collect();
+            workspace_root_for_paths(&restored_paths)
+        });
+        // Theme: "auto" resolves against the live window theme in
+        // resumed(); everything else resolves now (custom JSON
+        // colour schemes layered over the dark builtin, with a
+        // status-bar notice instead of a panic on bad files).
+        let theme_auto = options.theme_is_auto();
+        let (theme, theme_notice) = if theme_auto {
+            (Theme::dark(), None)
+        } else {
+            resolve_theme(&options.theme, options.data_dir.as_deref(), root.as_deref())
+        };
+        let (keybindings, keys_notice) = KeyBindings::load(options.data_dir.as_deref());
+        // Snippets + last macro load alongside the other data
+        // files; failures become status-bar notices, never
+        // startup errors.
+        let (snippets, snippets_notice) =
+            crate::snippets::load_snippets(options.data_dir.as_deref(), root.as_deref());
+        let (loaded_macro, macro_notice) = Macro::load(options.data_dir.as_deref());
+        let startup_parts: Vec<String> = [theme_notice, keys_notice, snippets_notice, macro_notice]
+            .into_iter()
+            .flatten()
+            .collect();
+        let startup_notice = if startup_parts.is_empty() {
+            None
+        } else {
+            Some(startup_parts.join("; "))
+        };
+        // Start the background index now (worker thread walks +
+        // parses; the UI thread never waits on it).
+        let index = root.clone().map(IndexHandle::start);
+        // Spellcheck dictionary (merged from every search path);
+        // None = no dictionary found, reported only on toggle.
+        let spell_dict =
+            crate::spell::load_dictionary(options.data_dir.as_deref(), root.as_deref());
+        Self {
+            initial_paths: paths,
+            started: false,
+            setup_error: None,
+            window: None,
+            gpu: None,
+            font_system,
+            swash: SwashCache::new(),
+            syntax: SyntaxEngine::new(),
+            atlas: Atlas::new(),
+            theme,
+            menlo,
+            tabs: Vec::new(),
+            active: 0,
+            scale: 1.0,
+            size_phys: (0, 0),
+            char_width: 0.0,
+            scroll_y: 0.0,
+            modifiers: ModifiersState::empty(),
+            mouse_pos: (0.0, 0.0),
+            mouse_down: false,
+            drag_anchor: None,
+            last_click: None,
+            last_click_count: 0,
+            internal_clipboard: String::new(),
+            preedit: None,
+            clipboard: arboard::Clipboard::new().ok(),
+            line_infos: Vec::new(),
+            tab_rects: Vec::new(),
+            status_language_rect: None,
+            text_top: 0.0,
+            text_height: 0.0,
+            origin_x: 0.0,
+            caret_px: None,
+            needs_redraw: true,
+            find_bar: FindBarState::new(),
+            find_files: FindFilesState::new(),
+            ff_search_rx: None,
+            ff_replace_rx: None,
+            ff_rects: Vec::new(),
+            ff_row_rects: Vec::new(),
+            ff_find_window_start: 0,
+            ff_replace_window_start: 0,
+            ff_include_window_start: 0,
+            ff_exclude_window_start: 0,
+            picker: PickerState::new(),
+            workspace_root: root,
+            workspace_files: Vec::new(),
+            workspace_walked: false,
+            index,
+            index_symbols_cache: Vec::new(),
+            index_cache_generation: 0,
+            hover: HoverTracker::new(),
+            ref_rx: None,
+            ref_buffer_hits: Vec::new(),
+            ref_word: String::new(),
+            notice: startup_notice,
+            completion: CompletionState::new(),
+            completion_rects: Vec::new(),
+            completion_blocked_revision: None,
+            git_info: GitInfo::default(),
+            git_canonical: std::collections::HashMap::new(),
+            git_lookup_cache: std::collections::HashMap::new(),
+            picker_rects: Vec::new(),
+            picker_window_start: 0,
+            chord_tracker: ChordTracker::new(),
+            bar_rects: Vec::new(),
+            find_window_start: 0,
+            replace_window_start: 0,
+            sidebar: SidebarState::new(),
+            sidebar_entries: Vec::new(),
+            sidebar_built: false,
+            sidebar_rects: Vec::new(),
+            sidebar_rect: None,
+            split: None,
+            right_scroll_y: 0.0,
+            right_line_infos: Vec::new(),
+            left_pane_rect: None,
+            right_pane_rect: None,
+            minimap_rect: None,
+            minimap_sampling: crate::panels::MinimapSampling::default(),
+            drag_tab: None,
+            minimap_drag: false,
+            theme_auto,
+            theme_name: options.theme.clone(),
+            font_size: options.font_size,
+            data_dir: options.data_dir.clone(),
+            child_window,
+            keybindings,
+            snippets,
+            snippet_session: None,
+            macro_recorder: MacroRecorder::new(),
+            macro_steps: loaded_macro.map_or_else(Vec::new, |m| m.steps),
+            macro_playing: false,
+            macro_suppress: 0,
+            recent_files,
+            restore_tabs,
+            restore_active,
+            restore_split,
+            session_signature: None,
+            session_last_write: None,
+            menu: None,
+            zen: false,
+            spell_enabled: false,
+            spell_dict,
+            column_drag: None,
+            first_frame_logged: false,
+            chord_guard: crate::chordguard::ChordGuard::new(),
+            #[cfg(feature = "python")]
+            py_console: PythonConsoleState::new(),
+            #[cfg(feature = "python")]
+            py_console_rect: None,
+            #[cfg(feature = "python")]
+            py_console_input_rect: None,
+            #[cfg(feature = "python")]
+            py_console_window_start: 0,
+        }
+    }
+
+    fn metrics(&self) -> Metrics {
+        Metrics::new(self.font_size * self.scale as f32, self.line_height())
+    }
+
+    fn line_height(&self) -> f32 {
+        self.font_size * LINE_HEIGHT_RATIO * self.scale as f32
+    }
+
+    fn padding(&self) -> f32 {
+        TEXT_PADDING * self.scale as f32
+    }
+
+    fn default_attrs(&self) -> Attrs<'static> {
+        let fg = self.theme.foreground;
+        Attrs::new()
+            .family(if self.menlo {
+                Family::Name("Menlo")
+            } else {
+                Family::Monospace
+            })
+            .color(Color::rgb(fg[0], fg[1], fg[2]))
+    }
+
+    /// Measures the monospace advance by shaping a probe string;
+    /// falls back to a 0.6em estimate.
+    fn probe_char_width(&mut self) -> f32 {
+        let metrics = self.metrics();
+        let mut buffer = Buffer::new_empty(metrics);
+        buffer.set_wrap(&mut self.font_system, Wrap::None);
+        buffer.set_size(
+            &mut self.font_system,
+            Some(1000.0),
+            Some(metrics.line_height),
+        );
+        let attrs = self.default_attrs();
+        buffer.set_text(
+            &mut self.font_system,
+            "MMMMMMMMMM",
+            &attrs,
+            Shaping::Advanced,
+            None,
+        );
+        if let Some(run) = buffer.layout_runs().next() {
+            let w = run.line_w / 10.0;
+            if w > 0.0 {
+                return w;
+            }
+        }
+        metrics.font_size * 0.6
+    }
+
+    fn active_tab(&self) -> &Tab {
+        &self.tabs[self.active.min(self.tabs.len() - 1)]
+    }
+
+    fn active_tab_mut(&mut self) -> &mut Tab {
+        let idx = self.active.min(self.tabs.len() - 1);
+        &mut self.tabs[idx]
+    }
+
+    fn update_title(&self) {
+        if let Some(window) = &self.window {
+            let tab = self.active_tab();
+            let dirty = if tab.editor.is_dirty() { "● " } else { "" };
+            window.set_title(&format!("{}{}", dirty, tab.title()));
+        }
+    }
+
+    /// Builds the native macOS menu bar (muda): an app menu plus
+    /// File/Edit/View submenus whose items dispatch into the same
+    /// [`CommandAction`] registry (clipboard items call the same
+    /// helpers the keyboard paths use). Menu events arrive through
+    /// the winit user-event channel (see `run_editor`); standard
+    /// accelerators are attached, so those chords are handled by
+    /// the menu before they reach winit key handling. Called once
+    /// from `resumed()` (muda requires the main thread on macOS);
+    /// a build failure leaves the app menu-less rather than
+    /// crashing startup.
+    fn build_native_menu(&mut self) {
+        use muda::accelerator::{Accelerator, Code, Modifiers};
+        fn item(
+            id: &'static str,
+            text: &'static str,
+            accelerator: Option<Accelerator>,
+        ) -> muda::MenuItem {
+            muda::MenuItem::with_id(id, text, true, accelerator)
+        }
+        fn accel(mods: Modifiers, key: Code) -> Option<Accelerator> {
+            Some(Accelerator::new(mods, key))
+        }
+        let meta = Modifiers::META;
+        let built = (|| -> muda::Result<muda::Menu> {
+            let menu = muda::Menu::new();
+
+            let app_sub = muda::Submenu::new("RustEdit", true);
+            app_sub.append(&muda::PredefinedMenuItem::about(None, None))?;
+            app_sub.append(&muda::PredefinedMenuItem::separator())?;
+            // Own Quit item (no accelerator): Cmd+Q stays on the
+            // winit path so it respects keybindings.json, and a
+            // click still flushes the live session before exit.
+            app_sub.append(&item("menu.quit", "Quit RustEdit", None))?;
+            menu.append(&app_sub)?;
+
+            let file_sub = muda::Submenu::new("File", true);
+            file_sub.append(&item(MENU_NEW_TAB, "New Tab", accel(meta, Code::KeyT)))?;
+            file_sub.append(&item(
+                MENU_NEW_WINDOW,
+                "New Window",
+                accel(meta, Code::KeyN),
+            ))?;
+            file_sub.append(&item("menu.save", "Save", accel(meta, Code::KeyS)))?;
+            file_sub.append(&item(
+                MENU_SAVE_AS,
+                "Save As...",
+                accel(meta | Modifiers::SHIFT, Code::KeyS),
+            ))?;
+            file_sub.append(&item(
+                "menu.close_tab",
+                "Close Tab",
+                accel(meta, Code::KeyW),
+            ))?;
+            menu.append(&file_sub)?;
+
+            let edit_sub = muda::Submenu::new("Edit", true);
+            edit_sub.append(&item("menu.undo", "Undo", accel(meta, Code::KeyZ)))?;
+            edit_sub.append(&item(
+                "menu.redo",
+                "Redo",
+                accel(meta | Modifiers::SHIFT, Code::KeyZ),
+            ))?;
+            edit_sub.append(&muda::PredefinedMenuItem::separator())?;
+            edit_sub.append(&item("menu.cut", "Cut", accel(meta, Code::KeyX)))?;
+            edit_sub.append(&item("menu.copy", "Copy", accel(meta, Code::KeyC)))?;
+            edit_sub.append(&item("menu.paste", "Paste", accel(meta, Code::KeyV)))?;
+            edit_sub.append(&muda::PredefinedMenuItem::separator())?;
+            edit_sub.append(&item("menu.find", "Find", accel(meta, Code::KeyF)))?;
+            edit_sub.append(&item(
+                "menu.find_in_files",
+                "Find in Files",
+                accel(meta | Modifiers::SHIFT, Code::KeyF),
+            ))?;
+            menu.append(&edit_sub)?;
+
+            let view_sub = muda::Submenu::new("View", true);
+            view_sub.append(&item(
+                "menu.toggle_sidebar",
+                "Toggle Sidebar",
+                accel(meta, Code::KeyB),
+            ))?;
+            view_sub.append(&item(
+                "menu.toggle_split",
+                "Toggle Split Editor",
+                accel(meta | Modifiers::ALT, Code::Backslash),
+            ))?;
+            view_sub.append(&muda::PredefinedMenuItem::separator())?;
+            view_sub.append(&item(
+                "menu.goto_anything",
+                "Goto Anything",
+                accel(meta, Code::KeyP),
+            ))?;
+            view_sub.append(&item("menu.python_console", "Python Console", None))?;
+            menu.append(&view_sub)?;
+
+            #[cfg(target_os = "macos")]
+            menu.init_for_nsapp();
+            Ok(menu)
+        })();
+        match built {
+            Ok(menu) => self.menu = Some(menu),
+            Err(err) => eprintln!("editor-ui: native menu unavailable: {err}"),
+        }
+    }
+
+    /// Dispatches one native-menu activation by its stable id.
+    /// Returns `true` when the app should quit (the Quit item
+    /// flushes the live session first, here).
+    fn dispatch_menu_event(&mut self, id: &str) -> bool {
+        match id {
+            "menu.cut" => {
+                self.copy_selection();
+                self.edit_active(|e| e.delete_selection());
+            }
+            "menu.copy" => self.copy_selection(),
+            "menu.paste" => self.paste(),
+            "menu.quit" => {
+                self.write_session();
+                return true;
+            }
+            _ => {
+                if let Some(action) = menu_action_for_id(id) {
+                    self.dispatch_command(action);
+                }
+            }
+        }
+        self.needs_redraw = true;
+        false
+    }
+
+    /// Cheap signature of everything the live session persists
+    /// (per-tab path/revision/dirty/caret, active tab, split);
+    /// compared in `about_to_wait` to debounce session writes
+    /// without serializing buffers every poll.
+    fn session_signature(&self) -> String {
+        let mut sig = String::new();
+        for tab in &self.tabs {
+            let caret = tab.editor.primary_selection().map_or(0, |s| s.head);
+            sig.push_str(&format!(
+                "{}|{}|{}|{};",
+                tab.path
+                    .as_ref()
+                    .map_or_else(String::new, |p| p.display().to_string()),
+                tab.editor.revision(),
+                tab.editor.is_dirty(),
+                caret,
+            ));
+        }
+        sig.push_str(&format!("#{}|", self.active));
+        match &self.split {
+            Some(split) => sig.push_str(&format!(
+                "{}:{}:{}",
+                split.left, split.right, split.focus_right
+            )),
+            None => sig.push('#'),
+        }
+        sig
+    }
+
+    /// Builds the live session snapshot from the current tabs.
+    fn live_session(&self) -> LiveSession {
+        let mut session = LiveSession {
+            recent_files: self.recent_files.clone(),
+            tabs: self
+                .tabs
+                .iter()
+                .map(|tab| LiveTab {
+                    path: tab.path.clone(),
+                    name: tab.title(),
+                    contents: if tab.editor.is_dirty() {
+                        Some(tab.editor.text())
+                    } else {
+                        None
+                    },
+                    caret: tab.editor.primary_selection().map_or(0, |s| s.head),
+                })
+                .collect(),
+            active_tab: self.active,
+            split: self.split.map(|s| LiveSplit {
+                left: s.left,
+                right: s.right,
+                focus_right: s.focus_right,
+            }),
+            saved_at_unix: 0,
+            ..LiveSession::default()
+        };
+        // Open tabs are the most recent files (first tab foremost),
+        // ahead of the shell/session seed list.
+        for tab in self.tabs.iter().rev() {
+            if let Some(path) = &tab.path {
+                session.touch_recent(path);
+            }
+        }
+        session
+    }
+
+    /// Writes the live session now (quit path and debounce expiry).
+    /// A failed write is left silent here: the next poll/quit
+    /// retries because the signature is only latched on success.
+    fn write_session(&mut self) {
+        // Child windows never write session.json (see App::new):
+        // the primary process owns the one session file.
+        if self.child_window {
+            return;
+        }
+        let Some(dir) = self.data_dir.clone() else {
+            return;
+        };
+        if self.tabs.is_empty() {
+            return;
+        }
+        let mut session = self.live_session();
+        if session.save(&dir).is_ok() {
+            self.session_signature = Some(self.session_signature());
+            self.session_last_write = Some(Instant::now());
+        }
+    }
+
+    /// Debounced session poll called from `about_to_wait`: writes
+    /// when the snapshot changed and the debounce window passed,
+    /// and returns the deadline to wake at while a write is due.
+    fn session_poll_deadline(&mut self) -> Option<Instant> {
+        if self.child_window || self.data_dir.is_none() || self.tabs.is_empty() {
+            return None;
+        }
+        let signature = self.session_signature();
+        if self.session_signature.as_deref() == Some(signature.as_str()) {
+            return None;
+        }
+        let now = Instant::now();
+        let due = self
+            .session_last_write
+            .map_or(now, |t| t + SESSION_DEBOUNCE);
+        if now >= due {
+            self.write_session();
+            None
+        } else {
+            Some(due)
+        }
+    }
+
+    /// Runs an editor mutation, then re-syncs syntax (incrementally,
+    /// via byte-diff), keeps the caret visible, and marks redraw.
+    fn edit_active<F: FnOnce(&mut Editor) -> bool>(&mut self, f: F) -> bool {
+        let old_text = self.active_tab().editor.text();
+        let changed = f(&mut self.active_tab_mut().editor);
+        // Capture the post-edit text once and share it between the
+        // syntax sync and the snippet/macro diff below (Phase 5:
+        // this was three separate `Editor::text()` rope->String
+        // copies per edit — several ms each on a ~1MB buffer).
+        let new_text = if changed {
+            Some(self.active_tab().editor.text())
+        } else {
+            None
+        };
+        if changed {
+            let idx = self.active.min(self.tabs.len() - 1);
+            let new_text = new_text.as_deref().unwrap_or("");
+            let App { tabs, syntax, .. } = &mut *self;
+            tabs[idx].sync_syntax_text(syntax, new_text, &old_text);
+            self.ensure_caret_visible();
+            self.needs_redraw = true;
+            self.update_title();
+        }
+        if changed {
+            // One old-vs-new text diff feeds both Phase 4
+            // features that hang off this choke point: the
+            // snippet session's tab-stop ranges follow the edit
+            // (a disjoint edit ends the session), and an active
+            // macro recording captures the edit as replayable
+            // insert/backspace steps (suppressed inside a
+            // dispatched command, which records itself instead,
+            // and during playback).
+            let new_text = new_text.as_deref().unwrap_or("");
+            let (range, inserted_len) = text_diff_edit(&old_text, new_text);
+            if let Some(session) = &mut self.snippet_session {
+                if !session.on_edit(range, inserted_len) {
+                    self.snippet_session = None;
+                }
+            }
+            if self.macro_recorder.is_recording() && !self.macro_playing && self.macro_suppress == 0
+            {
+                for step in crate::macros::steps_for_text_diff(&old_text, new_text) {
+                    self.macro_recorder.record(step);
+                }
+            }
+        }
+        if changed && self.find_bar.is_open() {
+            self.refresh_find_matches();
+        }
+        if changed && self.picker.is_open() {
+            self.refresh_picker();
+        }
+        if changed && self.spell_enabled {
+            let idx = self.active.min(self.tabs.len().saturating_sub(1));
+            self.refresh_spell_tab(idx);
+        }
+        if changed {
+            // Debounce = recompute only here, on buffer changes
+            // (never on a timer / caret move alone).
+            self.refresh_completion();
+        }
+        changed
+    }
+
+    /// Height of the find bar rows (0 when closed, so the closed
+    /// layout is exactly the Phase 1 layout).
+    fn find_bar_height(&self) -> f32 {
+        if !self.find_bar.is_open() {
+            return 0.0;
+        }
+        let rows = 1.0
+            + if self.find_bar.replace_visible() {
+                1.0
+            } else {
+                0.0
+            };
+        self.line_height() * rows
+    }
+
+    /// Recomputes the find bar's live matches for the active tab.
+    fn refresh_find_matches(&mut self) {
+        let App {
+            tabs,
+            active,
+            find_bar,
+            ..
+        } = &mut *self;
+        let idx = (*active).min(tabs.len() - 1);
+        find_bar.refresh_matches(&tabs[idx].editor);
+    }
+
+    /// Re-syncs the bar's current-match index to the editor selection.
+    fn sync_find_current(&mut self) {
+        if !self.find_bar.is_open() {
+            return;
+        }
+        let App {
+            tabs,
+            active,
+            find_bar,
+            ..
+        } = &mut *self;
+        let idx = (*active).min(tabs.len() - 1);
+        find_bar.sync_current_to_selection(&tabs[idx].editor);
+    }
+
+    /// Enter / Shift+Enter in the bar: select the next/previous match.
+    fn goto_match(&mut self, forward: bool) {
+        let range = {
+            let App {
+                tabs,
+                active,
+                find_bar,
+                ..
+            } = &mut *self;
+            let idx = (*active).min(tabs.len() - 1);
+            find_bar.advance(&tabs[idx].editor, forward)
+        };
+        if let Some(range) = range {
+            self.move_active(|e| {
+                e.set_selection(Selection::new(range.start, range.end));
+            });
+        }
+    }
+
+    /// Alt+Enter in the bar: select all occurrences at once.
+    fn select_all_bar_matches(&mut self) {
+        let matches: Vec<std::ops::Range<usize>> = self.find_bar.matches().to_vec();
+        if crate::overlay::select_all_matches(&mut self.active_tab_mut().editor, &matches) {
+            self.ensure_caret_visible();
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Cmd+Alt+Enter in replace mode: replace every occurrence as one
+    /// undo transaction (plain via `Editor::replace_all`, regex via
+    /// `Editor::regex_replace_all`), then report the count in the bar.
+    fn replace_all_from_bar(&mut self) {
+        let pattern = self.find_bar.find_text().to_string();
+        let replacement = self.find_bar.replace_text().to_string();
+        let mut result: Result<usize, String> = Ok(0);
+        if pattern.is_empty() {
+            self.find_bar.set_message(None);
+            return;
+        }
+        if self.find_bar.is_regex() {
+            self.edit_active(|e| match e.regex_replace_all(&pattern, &replacement) {
+                Ok(n) => {
+                    result = Ok(n);
+                    n > 0
+                }
+                Err(err) => {
+                    result = Err(err.to_string());
+                    false
+                }
+            });
+        } else {
+            let options = self.find_bar.options();
+            self.edit_active(|e| {
+                let n = e.replace_all(&pattern, &replacement, &options);
+                result = Ok(n);
+                n > 0
+            });
+        }
+        // edit_active already refreshed matches when text changed; an
+        // invalid regex changes nothing, so refresh the error here.
+        self.refresh_find_matches();
+        self.find_bar.set_message(match result {
+            Ok(n) => Some(format!("Replaced {n}")),
+            Err(_) => None,
+        });
+        self.needs_redraw = true;
+    }
+
+    /// Executes one consumed find-bar action.
+    fn execute_bar_action(&mut self, action: OverlayAction) {
+        match action {
+            OverlayAction::NextMatch => self.goto_match(true),
+            OverlayAction::PreviousMatch => self.goto_match(false),
+            OverlayAction::SelectAllOccurrences => self.select_all_bar_matches(),
+            OverlayAction::ReplaceAll => self.replace_all_from_bar(),
+            OverlayAction::TextChanged | OverlayAction::Toggled => {
+                self.refresh_find_matches();
+                self.needs_redraw = true;
+            }
+            OverlayAction::Closed => {
+                self.preedit = None;
+                self.needs_redraw = true;
+            }
+            OverlayAction::Consumed | OverlayAction::FocusChanged => {
+                self.needs_redraw = true;
+            }
+            OverlayAction::Unhandled => {}
+        }
+    }
+
+    /// Opens the find bar (`Cmd+F` / `Cmd+Alt+F` from the editor).
+    fn open_find_bar(&mut self, replace: bool) {
+        self.snippet_session = None;
+        self.preedit = None;
+        self.picker.close();
+        self.find_files.close();
+        self.close_python_console();
+        self.chord_tracker.clear();
+        if replace {
+            self.find_bar.toggle_replace();
+        } else {
+            self.find_bar.open_find();
+        }
+        self.refresh_find_matches();
+        self.needs_redraw = true;
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 3: Find in Files panel (worker-thread search/replace)
+    // -----------------------------------------------------------------
+
+    /// Panel height: the four fixed rows plus up to
+    /// `FIND_FILES_RENDERED` result rows (at least one status row).
+    /// 0 when closed, so the closed layout is unchanged.
+    fn find_files_height(&self) -> f32 {
+        if !self.find_files.is_open() {
+            return 0.0;
+        }
+        let rendered = self
+            .find_files
+            .results()
+            .groups
+            .iter()
+            .map(|g| g.matches.len() + 1)
+            .sum::<usize>()
+            .clamp(1, FIND_FILES_RENDERED) as f32;
+        self.line_height() * (FIND_FILES_FIXED_ROWS + rendered)
+    }
+
+    /// Opens the Find-in-Files panel (`Cmd+Shift+F` / palette),
+    /// closing the find bar and picker (mutual exclusion, like
+    /// the existing overlays). A retained pattern re-searches
+    /// immediately on the worker.
+    fn open_find_files(&mut self, replace_focused: bool) {
+        self.snippet_session = None;
+        self.preedit = None;
+        self.drag_anchor = None;
+        self.find_bar.close();
+        self.picker.close();
+        self.close_python_console();
+        self.hover.hide();
+        self.chord_tracker.clear();
+        self.find_files.open_panel(replace_focused);
+        self.refresh_find_files_search();
+        self.needs_redraw = true;
+    }
+
+    /// (Re)starts the worker search from the panel fields. An
+    /// empty pattern just clears the results; without a workspace
+    /// root there is nothing to walk (honest status, no panic).
+    /// The previous receiver is dropped, abandoning its search.
+    fn refresh_find_files_search(&mut self) {
+        if self.find_files.options().pattern.is_empty() {
+            self.ff_search_rx = None;
+            self.find_files.clear_results();
+            self.needs_redraw = true;
+            return;
+        }
+        let Some(root) = self.workspace_root.clone() else {
+            self.ff_search_rx = None;
+            self.find_files.clear_results();
+            self.find_files
+                .set_message(Some("No folder open to search".to_string()));
+            self.needs_redraw = true;
+            return;
+        };
+        self.find_files.set_searching(true);
+        self.ff_search_rx = Some(spawn_search(root, self.find_files.options()));
+        self.needs_redraw = true;
+    }
+
+    /// Executes one consumed panel action.
+    fn execute_ff_action(&mut self, action: FindFilesAction) {
+        match action {
+            FindFilesAction::TextChanged | FindFilesAction::Toggled => {
+                // The replace field does not affect the match list.
+                if self.find_files.focus() != FindFilesFocus::Replace
+                    || action == FindFilesAction::Toggled
+                {
+                    self.refresh_find_files_search();
+                }
+                self.needs_redraw = true;
+            }
+            FindFilesAction::JumpSelected => {
+                if let Some(m) = self.find_files.selected_match().cloned() {
+                    self.jump_to_file_match(&m);
+                }
+            }
+            FindFilesAction::ReplaceAll => self.start_replace_in_files(),
+            FindFilesAction::Closed => {
+                self.preedit = None;
+                self.needs_redraw = true;
+            }
+            FindFilesAction::Consumed
+            | FindFilesAction::FocusChanged
+            | FindFilesAction::SelectionMoved => {
+                self.needs_redraw = true;
+            }
+            FindFilesAction::Unhandled => {}
+        }
+    }
+
+    /// Jumps to one match: opens/switches to its file (focused
+    /// pane) and selects the matched range. The panel stays open
+    /// so Enter/arrow keys walk further matches.
+    fn jump_to_file_match(&mut self, m: &FileMatch) {
+        match self.find_tab_for_path(&m.path) {
+            Some(idx) => self.switch_tab(idx),
+            None => self.open_or_switch(&m.path),
+        }
+        let buffer = self.active_tab().editor.buffer();
+        // The open buffer may differ from the searched disk text
+        // (unsaved edits); clamping keeps the jump in range.
+        let start = buffer.byte_to_char_clamped(m.byte);
+        let end = buffer.byte_to_char_clamped(m.byte_end).max(start);
+        self.move_active(|e| e.set_selection(Selection::new(start, end)));
+        self.needs_redraw = true;
+    }
+
+    /// `Cmd+Enter` / Replace All: replaces in exactly the result
+    /// files on a worker thread. Completion (see
+    /// `poll_background`) reloads changed open tabs that are not
+    /// dirty; dirty tabs stay stale and are reported, never
+    /// silently overwritten.
+    fn start_replace_in_files(&mut self) {
+        let options = self.find_files.options();
+        let files = self.find_files.results().paths();
+        if options.pattern.is_empty() || files.is_empty() {
+            self.find_files
+                .set_message(Some("Nothing to replace — run a search first".to_string()));
+            self.needs_redraw = true;
+            return;
+        }
+        self.find_files.set_message(Some("Replacing…".to_string()));
+        self.ff_replace_rx = Some(spawn_replace(files, options));
+        self.needs_redraw = true;
+    }
+
+    /// Height of the picker rows (0 when closed, so the closed
+    /// layout is exactly the Phase 1 / find-bar layout).
+    fn picker_height(&self) -> f32 {
+        if !self.picker.is_open() {
+            return 0.0;
+        }
+        let rows = self.picker.items().len().clamp(1, PICKER_RENDERED) as f32;
+        self.line_height() * (1.0 + rows)
+    }
+
+    /// Opens Goto Anything (`Cmd+P`; `preset` is `":"` for goto-line
+    /// via `Ctrl+G`/`Cmd+G`, `"@"` for goto-symbol via `Cmd+R`).
+    fn open_goto_picker(&mut self, preset: &str) {
+        self.snippet_session = None;
+        self.preedit = None;
+        self.drag_anchor = None;
+        self.find_bar.close();
+        self.find_files.close();
+        self.close_python_console();
+        self.chord_tracker.clear();
+        self.ensure_workspace_files();
+        self.picker.open_goto(preset);
+        self.refresh_picker();
+    }
+
+    /// Opens the Command Palette (`Cmd+Shift+P`).
+    fn open_palette_picker(&mut self) {
+        self.snippet_session = None;
+        self.preedit = None;
+        self.drag_anchor = None;
+        self.find_bar.close();
+        self.find_files.close();
+        self.close_python_console();
+        self.chord_tracker.clear();
+        self.picker.open_palette();
+        self.refresh_picker();
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 5: embedded-Python console (feature "python")
+    // -----------------------------------------------------------------
+
+    /// Whether the Python console panel is open (always false
+    /// without the `python` feature, where no panel state exists).
+    fn python_console_open(&self) -> bool {
+        #[cfg(feature = "python")]
+        {
+            self.py_console.is_open()
+        }
+        #[cfg(not(feature = "python"))]
+        {
+            false
+        }
+    }
+
+    /// Panel height in physical px (0 when closed/Zen/feature off,
+    /// so the closed layout is exactly the Phase 1-4 layout).
+    fn python_console_height(&self) -> f32 {
+        if self.zen || !self.python_console_open() {
+            return 0.0;
+        }
+        crate::pybridge::CONSOLE_HEIGHT_LOGICAL * self.scale as f32
+    }
+
+    /// Top edge (physical px) of the open console panel from the
+    /// last frame, for mouse routing.
+    fn python_console_top(&self) -> Option<f32> {
+        #[cfg(feature = "python")]
+        {
+            self.py_console_rect.map(|r| r.1)
+        }
+        #[cfg(not(feature = "python"))]
+        {
+            None
+        }
+    }
+
+    /// Closes the console panel (no-op without the feature).
+    fn close_python_console(&mut self) {
+        #[cfg(feature = "python")]
+        self.py_console.close();
+    }
+
+    /// Palette/View-menu `editor.python_console`: toggles the
+    /// bottom panel. Without the `python` feature there is no
+    /// interpreter to talk to, so this only posts a notice.
+    fn open_python_console(&mut self) {
+        #[cfg(feature = "python")]
+        {
+            if self.py_console.is_open() {
+                self.py_console.close();
+            } else {
+                self.snippet_session = None;
+                self.preedit = None;
+                self.drag_anchor = None;
+                self.picker.close();
+                self.find_bar.close();
+                self.find_files.close();
+                self.chord_tracker.clear();
+                self.py_console.open();
+                if self.py_console.output().is_empty() {
+                    self.py_console
+                        .push_line("RustEdit Python console — try: rustedit.insert_text('hello')");
+                }
+            }
+            self.needs_redraw = true;
+        }
+        #[cfg(not(feature = "python"))]
+        {
+            self.notice = Some(
+                "Python support not compiled in — build with --features python (see README)"
+                    .to_string(),
+            );
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Evaluates the console input line: snapshots the active tab
+    /// into the bridge, runs the code, echoes the output, then
+    /// applies queued text edits (one undoable edit via
+    /// `edit_active`), a queued command/open/status.
+    #[cfg(feature = "python")]
+    fn eval_python_console(&mut self) {
+        let code = self.py_console.input().text().trim().to_string();
+        if code.is_empty() {
+            return;
+        }
+        self.py_console.push_line(format!(">>> {code}"));
+        self.py_console.clear_input();
+        let snapshot = {
+            let editor = &self.active_tab().editor;
+            let selections = editor
+                .selections()
+                .selections()
+                .iter()
+                .map(|s| {
+                    let r = s.range();
+                    (r.start, r.end)
+                })
+                .collect();
+            let tabs = self
+                .tabs
+                .iter()
+                .map(|t| match &t.path {
+                    Some(p) => p.display().to_string(),
+                    None => t.title(),
+                })
+                .collect();
+            BridgeState::new(&editor.text(), selections, tabs)
+        };
+        match crate::python::run_eval(snapshot, &code) {
+            Ok(outcome) => {
+                self.py_console.push_output(&outcome.output);
+                self.apply_bridge(outcome.bridge);
+            }
+            Err(e) => {
+                self.py_console
+                    .push_line(format!("Error: {e} (no changes applied)"));
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Applies a drained bridge after an eval: text effects go
+    /// through `edit_active` (syntax sync + one undo group), then
+    /// a queued registry command, a queued file open, and a queued
+    /// status message, in that order.
+    #[cfg(feature = "python")]
+    fn apply_bridge(&mut self, mut bridge: BridgeState) {
+        let mut pending = None;
+        self.edit_active(|e| {
+            let actions = bridge.apply_to_editor(e);
+            let changed = actions.text_changed;
+            pending = Some(actions);
+            changed
+        });
+        let Some(actions) = pending else { return };
+        if let Some(id) = actions.command {
+            match command_by_id(&id) {
+                Some(cmd) => {
+                    let action = cmd.action;
+                    self.dispatch_command(action);
+                }
+                None => {
+                    self.notice = Some(format!("Python: unknown command '{id}'"));
+                }
+            }
+        }
+        if let Some(path) = actions.open {
+            self.open_or_switch(Path::new(&path));
+        }
+        if let Some(message) = actions.status {
+            self.notice = Some(message);
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Keys for the console input (feature build): Enter evaluates,
+    /// Esc closes, editing keys mirror the find bar, plain
+    /// characters type into the input. Always handled — the panel
+    /// owns the keyboard while open.
+    #[cfg(feature = "python")]
+    fn on_python_console_key(&mut self, chord: &KeyChord) -> KeyOutcome {
+        if chord.cmd && !chord.alt && !chord.ctrl {
+            match chord.key {
+                KeyKind::Character('v') => {
+                    let text = self.clipboard_text();
+                    self.py_console.input_mut().insert_str(&text);
+                    self.needs_redraw = true;
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::Character('c') | KeyKind::Character('x') => {
+                    let cut = chord.key == KeyKind::Character('x');
+                    let input = self.py_console.input().clone();
+                    let sel = input.selection_range();
+                    let text: String = input
+                        .text()
+                        .chars()
+                        .skip(sel.start)
+                        .take(sel.len())
+                        .collect();
+                    if !text.is_empty() {
+                        self.internal_clipboard = text.clone();
+                        if let Some(clipboard) = &mut self.clipboard {
+                            let _ = clipboard.set_text(text);
+                        }
+                    }
+                    if cut {
+                        self.py_console.input_mut().insert_str("");
+                    }
+                    self.needs_redraw = true;
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::Character('a') => {
+                    self.py_console.input_mut().select_all();
+                    self.needs_redraw = true;
+                    return KeyOutcome::Handled;
+                }
+                _ => {}
+            }
+        }
+        if chord.key == KeyKind::Enter && !chord.cmd && !chord.alt && !chord.ctrl {
+            self.eval_python_console();
+            return KeyOutcome::Handled;
+        }
+        if chord.key == KeyKind::Escape && !chord.cmd && !chord.alt && !chord.ctrl {
+            self.py_console.close();
+            self.needs_redraw = true;
+            return KeyOutcome::Handled;
+        }
+        let input = self.py_console.input_mut();
+        let extend = chord.shift;
+        match chord.key {
+            KeyKind::Backspace if chord.cmd && !chord.alt && !chord.ctrl => {
+                input.delete_to_start();
+            }
+            KeyKind::Backspace if chord.alt && !chord.cmd && !chord.ctrl => {
+                input.delete_word_backward();
+            }
+            KeyKind::Backspace if !chord.cmd && !chord.alt && !chord.ctrl => {
+                input.backspace();
+            }
+            KeyKind::Delete if !chord.cmd && !chord.alt && !chord.ctrl => {
+                input.delete_forward();
+            }
+            KeyKind::ArrowLeft if chord.alt && !chord.cmd && !chord.ctrl => {
+                input.move_word_left(extend);
+            }
+            KeyKind::ArrowLeft if chord.cmd && !chord.alt && !chord.ctrl => {
+                input.home(extend);
+            }
+            KeyKind::ArrowLeft if !chord.alt && !chord.ctrl => {
+                input.move_left(extend);
+            }
+            KeyKind::ArrowRight if chord.alt && !chord.cmd && !chord.ctrl => {
+                input.move_word_right(extend);
+            }
+            KeyKind::ArrowRight if chord.cmd && !chord.alt && !chord.ctrl => {
+                input.end(extend);
+            }
+            KeyKind::ArrowRight if !chord.alt && !chord.ctrl => {
+                input.move_right(extend);
+            }
+            KeyKind::Home => input.home(extend),
+            KeyKind::End => input.end(extend),
+            KeyKind::Character(c) if !chord.cmd && !chord.alt && !chord.ctrl => {
+                let mut buf = [0u8; 4];
+                input.insert_str(c.encode_utf8(&mut buf));
+            }
+            _ => {}
+        }
+        self.needs_redraw = true;
+        KeyOutcome::Handled
+    }
+
+    /// IME commits land in the console input while it is open.
+    #[cfg(feature = "python")]
+    fn insert_python_console_text(&mut self, text: &str) {
+        self.py_console.input_mut().insert_str(text);
+        self.needs_redraw = true;
+    }
+
+    #[cfg(not(feature = "python"))]
+    fn on_python_console_key(&mut self, _chord: &KeyChord) -> KeyOutcome {
+        KeyOutcome::Handled
+    }
+
+    #[cfg(not(feature = "python"))]
+    fn insert_python_console_text(&mut self, _text: &str) {}
+
+    /// Ensures the background index is running (started in
+    /// `App::new` when a root exists). The walk itself happens on
+    /// the worker; this never blocks the UI thread. The published
+    /// file list arrives via [`Self::sync_index_cache`].
+    fn ensure_workspace_files(&mut self) {
+        if self.workspace_walked {
+            return;
+        }
+        self.workspace_walked = true;
+        if self.index.is_none() {
+            if let Some(root) = self.workspace_root.clone() {
+                self.index = Some(IndexHandle::start(root));
+            }
+        }
+    }
+
+    /// Non-blockingly drains the index worker. When a newer
+    /// snapshot landed, refreshes the file list + the flattened
+    /// `@`-picker symbol cache (only then), and optionally
+    /// refreshes an open Goto picker so results appear
+    /// incrementally while the build is still running.
+    fn sync_index_cache(&mut self, refresh_open_picker: bool) {
+        let Some(handle) = &mut self.index else {
+            return;
+        };
+        if !handle.poll() {
+            return;
+        }
+        let snapshot = handle.snapshot().clone();
+        if snapshot.generation() <= self.index_cache_generation {
+            return;
+        }
+        self.index_cache_generation = snapshot.generation();
+        self.workspace_files = snapshot.files().to_vec();
+        self.index_symbols_cache = snapshot
+            .all_symbols()
+            .into_iter()
+            .map(|s| WorkspaceSymbol {
+                path: s.path,
+                name: s.name,
+                kind: format!("{:?}", s.kind),
+                byte: s.start_byte,
+            })
+            .collect();
+        self.workspace_walked = true;
+        self.needs_redraw = true;
+        if refresh_open_picker && self.picker.is_open() && self.picker.kind() == PickerKind::Goto {
+            self.refresh_picker();
+        }
+    }
+
+    /// Polls all background work without blocking: the symbol
+    /// index, any in-flight reference search, and the hover
+    /// dwell. Called from `about_to_wait` (scheduled wakeups)
+    /// and at the top of each window event.
+    fn poll_background(&mut self) {
+        // Find-in-Files search completion -> panel results.
+        if let Some(rx) = &self.ff_search_rx {
+            match rx.try_recv() {
+                Ok(results) => {
+                    self.ff_search_rx = None;
+                    self.find_files.set_results(results);
+                    self.needs_redraw = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ff_search_rx = None;
+                    self.find_files.set_searching(false);
+                    self.needs_redraw = true;
+                }
+            }
+        }
+        // Find-in-Files replace completion: reload changed open
+        // tabs (clean ones only; dirty tabs stay stale, reported
+        // in the panel message), then re-search so the list
+        // reflects the rewritten files.
+        if let Some(rx) = &self.ff_replace_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.ff_replace_rx = None;
+                    let mut stale = 0usize;
+                    for path in &res.changed_files {
+                        let Some(idx) = self.find_tab_for_path(path) else {
+                            continue;
+                        };
+                        if self.tabs[idx].editor.is_dirty() {
+                            stale += 1;
+                            continue;
+                        }
+                        let old_text = self.tabs[idx].editor.text();
+                        self.tabs[idx] = Tab::new(Some(path.clone()));
+                        let App {
+                            tabs,
+                            syntax,
+                            index,
+                            ..
+                        } = &mut *self;
+                        tabs[idx].sync_syntax(syntax, &old_text);
+                        if let Some(handle) = index {
+                            let text = tabs[idx].editor.text();
+                            handle.mark_dirty(path, &text);
+                        }
+                    }
+                    let mut message = format!(
+                        "Replaced {} in {} file(s)",
+                        res.replacements,
+                        res.changed_files.len()
+                    );
+                    if stale > 0 {
+                        message.push_str(&format!(
+                            "; {stale} dirty tab(s) not reloaded — close/reopen to refresh"
+                        ));
+                    }
+                    if let Some(first) = res.errors.first() {
+                        message.push_str(&format!("; {first}"));
+                    }
+                    self.find_files.set_message(Some(message));
+                    self.refresh_find_matches();
+                    self.refresh_find_files_search();
+                    self.needs_redraw = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ff_replace_rx = None;
+                    self.find_files
+                        .set_message(Some("Replace failed (worker stopped)".to_string()));
+                    self.needs_redraw = true;
+                }
+            }
+        }
+        self.sync_index_cache(true);
+        // Reference search completion -> Intel picker.
+        if let Some(rx) = &self.ref_rx {
+            match rx.try_recv() {
+                Ok(mut hits) => {
+                    self.ref_rx = None;
+                    hits.append(&mut self.ref_buffer_hits);
+                    hits.sort_by(|a, b| a.path.cmp(&b.path).then(a.byte.cmp(&b.byte)));
+                    hits.dedup_by(|a, b| a.path == b.path && a.byte == b.byte);
+                    hits.truncate(crate::index::MAX_REFERENCE_RESULTS);
+                    self.open_reference_picker(hits);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.ref_rx = None;
+                    self.ref_buffer_hits.clear();
+                }
+            }
+        }
+        // Hover dwell elapsed -> build the popup (if a def exists).
+        if self.hover.poll_ready(Instant::now()) {
+            self.build_hover_popup_now();
+        }
+    }
+
+    /// Whether background work is in flight (poll wakeups needed).
+    fn background_busy(&self) -> bool {
+        self.ref_rx.is_some()
+            || self.ff_search_rx.is_some()
+            || self.ff_replace_rx.is_some()
+            || self.index.as_ref().is_some_and(|h| h.is_building())
+    }
+
+    /// Symbol snapshot of the active tab (editor-syntax), forcing a
+    /// sync parse when the tab has no tree yet.
+    fn current_symbol_refs(&mut self) -> Vec<SymbolRef> {
+        let idx = self.active.min(self.tabs.len() - 1);
+        if self.tabs[idx].parsed.is_none() {
+            let App { tabs, syntax, .. } = &mut *self;
+            tabs[idx].sync_syntax(syntax, "");
+        }
+        match &self.tabs[idx].parsed {
+            Some(doc) => self
+                .syntax
+                .symbols(doc)
+                .into_iter()
+                .map(|s| SymbolRef {
+                    name: s.name,
+                    kind: format!("{:?}", s.kind),
+                    byte: s.start_byte,
+                })
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Rebuilds picker items from snapshots for the current input.
+    fn refresh_picker(&mut self) {
+        if !self.picker.is_open() {
+            return;
+        }
+        let items: Vec<PickerItem> = match self.picker.kind() {
+            PickerKind::Palette => filter_commands(self.picker.text())
+                .into_iter()
+                .map(|c| PickerItem::Command {
+                    name: c.name.to_string(),
+                    action: c.action,
+                })
+                .collect(),
+            // Fixed-result picker: keep the items App set once
+            // (input edits do not rebuild definitions/references).
+            PickerKind::Intel => self.picker.items().to_vec(),
+            PickerKind::Goto => {
+                let query = parse_goto_query(self.picker.text());
+                if query.mode == GotoMode::Symbols {
+                    // Background index only (never a sync scan):
+                    // empty cache = current-file symbols, exactly
+                    // the Phase 2 fallback while building/no root.
+                    self.sync_index_cache(false);
+                }
+                let symbols = if query.mode == GotoMode::Symbols {
+                    self.current_symbol_refs()
+                } else {
+                    Vec::new()
+                };
+                let words = if query.mode == GotoMode::Word {
+                    word_candidates(&self.active_tab().editor.text())
+                } else {
+                    Vec::new()
+                };
+                let tabs: Vec<(usize, Option<PathBuf>, String)> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (i, t.path.clone(), t.title()))
+                    .collect();
+                let ctx = GotoContext {
+                    workspace_files: &self.workspace_files,
+                    workspace_root: self.workspace_root.as_deref(),
+                    open_tabs: &tabs,
+                    current_symbols: &symbols,
+                    workspace_symbols: &self.index_symbols_cache,
+                    current_words: &words,
+                    current_file: self.active_tab().path.clone(),
+                };
+                build_goto_candidates(&ctx, &query)
+                    .into_iter()
+                    .map(PickerItem::Goto)
+                    .collect()
+            }
+        };
+        self.picker.set_items(items);
+        self.needs_redraw = true;
+    }
+
+    /// Executes one consumed picker action.
+    fn execute_picker_action(&mut self, action: PickerAction) {
+        match action {
+            PickerAction::Accept(idx) => self.accept_picker(idx),
+            PickerAction::TextChanged => self.refresh_picker(),
+            PickerAction::Closed => {
+                self.preedit = None;
+                self.needs_redraw = true;
+            }
+            PickerAction::Consumed => {
+                self.needs_redraw = true;
+            }
+            PickerAction::Unhandled => {}
+        }
+    }
+
+    /// Closes the picker and runs the chosen item (goto target or
+    /// palette command dispatch).
+    fn accept_picker(&mut self, idx: usize) {
+        self.accept_picker_side(idx, false);
+    }
+
+    /// `accept_picker` with side-by-side routing: `Cmd+click` on
+    /// an intelligence-picker row opens the definition in the
+    /// other pane (enabling the split when it was off).
+    fn accept_picker_side(&mut self, idx: usize, side_by_side: bool) {
+        let Some(item) = self.picker.items().get(idx).cloned() else {
+            return;
+        };
+        let intel = self.picker.kind() == PickerKind::Intel;
+        self.picker.close();
+        self.preedit = None;
+        match item {
+            PickerItem::Goto(candidate) if intel => {
+                self.execute_intel_target(candidate.target, side_by_side);
+            }
+            PickerItem::Goto(candidate) => self.execute_goto_target(candidate.target),
+            PickerItem::Command { action, .. } => self.dispatch_command(action),
+            PickerItem::Snippet { trigger, .. } => {
+                if let Some(snippet) =
+                    crate::snippets::snippet_by_trigger(&self.snippets, &trigger).cloned()
+                {
+                    self.expand_snippet_at_caret(&snippet);
+                }
+            }
+            PickerItem::Language { language, .. } => {
+                self.set_active_language(language);
+            }
+            PickerItem::Theme {
+                name, theme_name, ..
+            } => {
+                self.apply_theme_setting(&theme_name, &name);
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Executes a definition/reference picker target with
+    /// split-aware routing (see `jump_to_symbol`).
+    fn execute_intel_target(&mut self, target: GotoTarget, side_by_side: bool) {
+        match target {
+            GotoTarget::Symbol { file, byte } => {
+                self.jump_to_symbol(file, byte, side_by_side);
+            }
+            GotoTarget::Line { file, line } => {
+                if let Some(path) = &file {
+                    self.jump_to_symbol(Some(path.clone()), 0, side_by_side);
+                }
+                self.jump_to_line(line);
+            }
+            other => self.execute_goto_target(other),
+        }
+    }
+
+    /// The single dispatch for every registered command
+    /// (`commands.rs`); exhaustive over `CommandAction`.
+    ///
+    /// Macro capture wraps the real dispatch: while recording,
+    /// every non-macro-control action is recorded as a `command`
+    /// step, and text edits made inside the command are
+    /// suppressed from the `edit_active` text-diff capture (the
+    /// command step replays them). Playback re-enters here with
+    /// capture suspended via `macro_playing`.
+    fn dispatch_command(&mut self, action: CommandAction) {
+        let macro_control = matches!(
+            action,
+            CommandAction::RecordMacro
+                | CommandAction::StopRecording
+                | CommandAction::PlayMacro
+                | CommandAction::InsertSnippet
+        );
+        if !macro_control && self.macro_recorder.is_recording() && !self.macro_playing {
+            if let Some(cmd) = crate::commands::COMMANDS
+                .iter()
+                .find(|c| c.action == action)
+            {
+                let id = cmd.id.to_string();
+                self.macro_recorder.record(MacroStep::Command { id });
+            }
+        }
+        self.macro_suppress += 1;
+        self.dispatch_command_inner(action);
+        self.macro_suppress -= 1;
+    }
+
+    fn dispatch_command_inner(&mut self, action: CommandAction) {
+        match action {
+            CommandAction::NewTab => self.new_tab(),
+            CommandAction::NewWindow => self.new_window(),
+            CommandAction::Save => self.save_active(),
+            CommandAction::SaveAs => self.save_as_active(),
+            CommandAction::SelectLanguage => self.open_language_picker(),
+            CommandAction::SelectTheme => self.open_theme_picker(),
+            CommandAction::CloseTab => {
+                let idx = self.active;
+                self.close_tab(idx);
+            }
+            CommandAction::Find => self.open_find_bar(false),
+            CommandAction::FindReplace => self.open_find_bar(true),
+            CommandAction::FindNext => {
+                self.open_find_bar(false);
+                self.goto_match(true);
+            }
+            CommandAction::FindPrevious => {
+                self.open_find_bar(false);
+                self.goto_match(false);
+            }
+            CommandAction::FindInFiles => self.open_find_files(false),
+            CommandAction::ReplaceInFiles => self.open_find_files(true),
+            CommandAction::AddNextOccurrence => {
+                self.move_active(|e| {
+                    crate::overlay::add_next_occurrence(e);
+                });
+            }
+            CommandAction::SkipOccurrence => {
+                self.move_active(|e| {
+                    crate::overlay::skip_occurrence(e);
+                });
+            }
+            CommandAction::SplitIntoLines => {
+                self.move_active(|e| {
+                    split_selections_into_lines(e);
+                });
+            }
+            CommandAction::DuplicateLine => {
+                self.edit_active(|e| e.duplicate_lines());
+            }
+            CommandAction::MoveLineUp => {
+                self.edit_active(|e| e.move_lines_up());
+            }
+            CommandAction::MoveLineDown => {
+                self.edit_active(|e| e.move_lines_down());
+            }
+            CommandAction::SortAscending => {
+                self.edit_active(|e| e.sort_lines_ascending());
+            }
+            CommandAction::SortDescending => {
+                self.edit_active(|e| e.sort_lines_descending());
+            }
+            CommandAction::UpperCase => {
+                self.edit_active(|e| e.to_uppercase());
+            }
+            CommandAction::LowerCase => {
+                self.edit_active(|e| e.to_lowercase());
+            }
+            CommandAction::TitleCase => {
+                self.edit_active(|e| e.to_title_case());
+            }
+            CommandAction::SnakeCase => {
+                self.edit_active(|e| e.to_snake_case());
+            }
+            CommandAction::CamelCase => {
+                self.edit_active(|e| e.to_camel_case());
+            }
+            CommandAction::KebabCase => {
+                self.edit_active(|e| e.to_kebab_case());
+            }
+            CommandAction::ToggleComment => {
+                if let Some(tokens) = comment_tokens(self.active_tab().language) {
+                    self.edit_active(|e| e.toggle_comment(&tokens));
+                }
+            }
+            CommandAction::Undo => {
+                self.edit_active(|e| e.undo());
+            }
+            CommandAction::Redo => {
+                self.edit_active(|e| e.redo());
+            }
+            CommandAction::SelectAll => {
+                self.move_active(|e| e.select_all());
+            }
+            CommandAction::GotoAnything => self.open_goto_picker(""),
+            CommandAction::GotoLine => self.open_goto_picker(":"),
+            CommandAction::GotoSymbol => self.open_goto_picker("@"),
+            CommandAction::GotoSymbolInProject => self.open_goto_picker("@"),
+            CommandAction::GotoDefinition => self.goto_definition_at_caret(false),
+            CommandAction::GotoReference => self.goto_references_at_caret(),
+            CommandAction::PrettifyJson => self.prettify_json_active(),
+            CommandAction::ToggleSidebar => self.toggle_sidebar(),
+            CommandAction::ToggleSplit => self.toggle_split(),
+            CommandAction::InsertSnippet => self.open_snippet_picker(),
+            CommandAction::RecordMacro => self.start_macro_recording(),
+            CommandAction::StopRecording => self.stop_macro_recording(),
+            CommandAction::PlayMacro => self.play_macro(),
+            CommandAction::ToggleDistractionFree => self.toggle_zen(),
+            CommandAction::ToggleSpellcheck => self.toggle_spellcheck(),
+            CommandAction::FixSpelling => self.fix_spelling(),
+            CommandAction::PythonConsole => self.open_python_console(),
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 4: snippets and macros
+    // -----------------------------------------------------------------
+
+    /// The word range + text immediately before a single collapsed
+    /// caret (the Tab-expansion trigger candidate).
+    fn word_before_caret(&self) -> Option<(std::ops::Range<usize>, String)> {
+        let editor = &self.active_tab().editor;
+        let selections = editor.selections().selections();
+        if selections.len() != 1 || !selections[0].is_caret() {
+            return None;
+        }
+        let head = selections[0].head.min(editor.len_chars());
+        let buffer = editor.buffer();
+        let mut start = head;
+        while start > 0 && editor_core::is_word_char(buffer.char_at(start - 1)) {
+            start -= 1;
+        }
+        if start == head {
+            return None;
+        }
+        Some((start..head, buffer.slice(start..head)))
+    }
+
+    /// Expands `snippet` at the active caret: replaces the trigger
+    /// word before the caret when it matches, otherwise the
+    /// current selection, then starts a tab-stop session (or
+    /// places the caret at `$0` for field-less bodies). Returns
+    /// whether an expansion happened.
+    fn expand_snippet_at_caret(&mut self, snippet: &Snippet) -> bool {
+        self.snippet_session = None;
+        let (replace_range, base) = {
+            let editor = &self.active_tab().editor;
+            let selections = editor.selections().selections();
+            if selections.len() != 1 {
+                self.notice = Some("Snippets need a single caret".to_string());
+                self.needs_redraw = true;
+                return false;
+            }
+            let sel = selections[0];
+            match self.word_before_caret() {
+                Some((range, word)) if word == snippet.trigger => (range.clone(), range.start),
+                _ => (sel.range(), sel.range().start),
+            }
+        };
+        let expansion = crate::snippets::expand_body(&snippet.body);
+        let text = expansion.text.clone();
+        let applied = self.edit_active(|e| e.apply_edits(vec![(replace_range, text)], None));
+        if !applied {
+            return false;
+        }
+        // The expansion edit must not pop autocomplete open over
+        // the first field (same suppression as accept_completion).
+        self.completion.close();
+        self.completion_blocked_revision = Some(self.active_tab().editor.revision());
+        match SnippetSession::new(&expansion, base) {
+            Some(session) => {
+                let selection = session.current_selection();
+                self.snippet_session = Some(session);
+                if let Some(selection) = selection {
+                    self.active_tab_mut().editor.set_selection(selection);
+                }
+            }
+            None => {
+                self.active_tab_mut()
+                    .editor
+                    .set_selection(Selection::caret(base + expansion.final_caret));
+            }
+        }
+        self.needs_redraw = true;
+        true
+    }
+
+    /// Tab in the editor (no overlay/preedit): advances an active
+    /// snippet session to its next field, or expands the trigger
+    /// word before the caret. Returns whether Tab was consumed.
+    fn snippet_tab(&mut self) -> bool {
+        if self.overlay_open() || self.preedit.is_some() {
+            return false;
+        }
+        if self.snippet_session.is_some() {
+            let (next, final_sel) = {
+                let session = self.snippet_session.as_mut().expect("checked above");
+                let final_sel = session.final_selection();
+                (session.advance(), final_sel)
+            };
+            match next {
+                Some(selection) => {
+                    self.active_tab_mut().editor.set_selection(selection);
+                }
+                None => {
+                    self.snippet_session = None;
+                    self.active_tab_mut().editor.set_selection(final_sel);
+                }
+            }
+            self.ensure_caret_visible();
+            self.needs_redraw = true;
+            return true;
+        }
+        let Some((_, word)) = self.word_before_caret() else {
+            return false;
+        };
+        let Some(snippet) = crate::snippets::snippet_by_trigger(&self.snippets, &word).cloned()
+        else {
+            return false;
+        };
+        self.expand_snippet_at_caret(&snippet)
+    }
+
+    /// Opens the Insert Snippet picker listing every loaded
+    /// snippet (Intel-kind fixed list, like definitions).
+    fn open_snippet_picker(&mut self) {
+        if self.snippets.is_empty() {
+            self.notice = Some("No snippets available".to_string());
+            self.needs_redraw = true;
+            return;
+        }
+        self.preedit = None;
+        self.drag_anchor = None;
+        self.find_bar.close();
+        self.find_files.close();
+        self.chord_tracker.clear();
+        self.hover.hide();
+        self.snippet_session = None;
+        self.picker.open_snippets();
+        let items = self
+            .snippets
+            .iter()
+            .map(|s| PickerItem::Snippet {
+                name: s.name.clone(),
+                trigger: s.trigger.clone(),
+            })
+            .collect();
+        self.picker.set_items(items);
+        self.needs_redraw = true;
+    }
+
+    /// Starts a fresh macro recording (discarding an unfinished
+    /// one). Ignored during playback.
+    fn start_macro_recording(&mut self) {
+        if self.macro_playing {
+            self.notice = Some("Cannot record while a macro is playing".to_string());
+            self.needs_redraw = true;
+            return;
+        }
+        self.macro_recorder.start();
+        self.notice = Some("Recording macro… (Cmd+Shift+M or Stop Recording)".to_string());
+        self.needs_redraw = true;
+    }
+
+    /// Stops recording, keeps the macro for playback, and
+    /// persists it to `<data dir>/macro.json` when a data dir
+    /// exists (in-memory only otherwise).
+    fn stop_macro_recording(&mut self) {
+        let Some(macro_) = self.macro_recorder.stop() else {
+            self.notice = Some("No macro recording in progress".to_string());
+            self.needs_redraw = true;
+            return;
+        };
+        let count = macro_.steps.len();
+        self.macro_steps = macro_.steps.clone();
+        let suffix = match &self.data_dir {
+            Some(dir) => match macro_.save(dir) {
+                Ok(()) => " (saved to macro.json)",
+                Err(err) => {
+                    self.notice = Some(format!("Macro recorded but not saved: {err}"));
+                    self.needs_redraw = true;
+                    return;
+                }
+            },
+            None => " (not persisted: no data dir this run)",
+        };
+        self.notice = Some(format!("Macro recorded: {count} step(s){suffix}"));
+        self.needs_redraw = true;
+    }
+
+    /// `Cmd+Shift+M`: stop when recording, start when idle.
+    fn toggle_macro_recording(&mut self) {
+        if self.macro_recorder.is_recording() {
+            self.stop_macro_recording();
+        } else {
+            self.start_macro_recording();
+        }
+    }
+
+    /// Replays the last macro through the same dispatch/edit
+    /// paths it was captured from. Capture is suspended while
+    /// playing (and a Play step inside a hand-edited macro.json
+    /// cannot recurse).
+    fn play_macro(&mut self) {
+        if self.macro_playing {
+            return;
+        }
+        if self.macro_steps.is_empty() {
+            self.notice = Some("No macro recorded yet".to_string());
+            self.needs_redraw = true;
+            return;
+        }
+        let steps = self.macro_steps.clone();
+        self.snippet_session = None;
+        self.macro_playing = true;
+        for step in &steps {
+            match step {
+                MacroStep::Command { id } => {
+                    if let Some(cmd) = command_by_id(id) {
+                        let action = cmd.action;
+                        self.dispatch_command(action);
+                    }
+                }
+                MacroStep::Insert { text } => {
+                    let text = text.clone();
+                    self.edit_active(|e| e.insert(&text));
+                }
+                MacroStep::Backspace { count } => {
+                    for _ in 0..*count {
+                        self.edit_active(|e| e.delete_backward());
+                    }
+                }
+            }
+        }
+        self.macro_playing = false;
+        self.notice = Some(format!("Played macro ({} step(s))", steps.len()));
+        self.needs_redraw = true;
+    }
+
+    /// Executes a chosen goto target.
+    fn execute_goto_target(&mut self, target: GotoTarget) {
+        match target {
+            GotoTarget::OpenFile(path) => self.open_or_switch(&path),
+            GotoTarget::SwitchTab(idx) => self.switch_tab(idx),
+            GotoTarget::Symbol { file, byte } => {
+                if let Some(path) = &file {
+                    self.open_or_switch(path);
+                }
+                self.jump_to_byte(byte);
+            }
+            GotoTarget::Line { file, line } => {
+                if let Some(path) = &file {
+                    self.open_or_switch(path);
+                }
+                self.jump_to_line(line);
+            }
+            GotoTarget::Word { range } => {
+                let len = self.active_tab().editor.len_chars();
+                let end = range.end.min(len);
+                let start = range.start.min(end);
+                self.move_active(|e| e.set_selection(Selection::new(start, end)));
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 3 intelligence: definition / references / hover
+    // -----------------------------------------------------------------
+
+    /// Whether two paths name the same file (string or canonical).
+    fn paths_same_file(a: &Path, b: &Path) -> bool {
+        a == b
+            || (std::fs::canonicalize(a).ok().is_some()
+                && std::fs::canonicalize(a).ok() == std::fs::canonicalize(b).ok())
+    }
+
+    /// Finds the tab showing `path`, if any (path/canonical eq).
+    fn find_tab_for_path(&self, path: &Path) -> Option<usize> {
+        self.tabs.iter().position(|t| match &t.path {
+            Some(p) => Self::paths_same_file(p, path),
+            None => false,
+        })
+    }
+
+    /// Returns the tab for `path`, creating + syntax-syncing it
+    /// when absent, without switching panes (callers route it).
+    fn ensure_tab(&mut self, path: &Path) -> usize {
+        if let Some(idx) = self.find_tab_for_path(path) {
+            return idx;
+        }
+        self.tabs.push(Tab::new(Some(path.to_path_buf())));
+        let idx = self.tabs.len() - 1;
+        let App { tabs, syntax, .. } = &mut *self;
+        tabs[idx].sync_syntax(syntax, "");
+        idx
+    }
+
+    /// Jumps to byte `byte` in definition file `file`. Routing:
+    /// same-file (or no file) just moves the caret; otherwise the
+    /// definition opens in the *other* pane when `side_by_side`
+    /// (Cmd+click) or a split already exists, and is focused
+    /// there; with no split it opens in the focused pane.
+    fn jump_to_symbol(&mut self, file: Option<PathBuf>, byte: usize, side_by_side: bool) {
+        let focused_path = self.active_tab().path.clone();
+        let same_file = match (&file, &focused_path) {
+            (None, _) => true,
+            (Some(p), Some(cur)) => Self::paths_same_file(p, cur),
+            (Some(_), None) => false,
+        };
+        if same_file {
+            self.jump_to_byte(byte);
+            return;
+        }
+        let path = file.expect("non-same-file jump has a path");
+        let idx = self.ensure_tab(&path);
+        if side_by_side || self.split.is_some() {
+            let already_focused = self.split.is_some_and(|s| s.is_focused_tab(idx));
+            if !already_focused {
+                self.open_tab_in_other_pane(idx);
+                if let Some(s) = self.split {
+                    let right = s.right == idx;
+                    self.focus_pane(right);
+                }
+            }
+        } else {
+            self.switch_tab(idx);
+        }
+        self.jump_to_byte(byte);
+    }
+
+    /// Symbols of tab `idx` as indexed symbols (path may be empty
+    /// for untitled tabs), syncing its parse tree first if needed.
+    fn symbols_for_tab(&mut self, idx: usize) -> Vec<IndexedSymbol> {
+        if idx >= self.tabs.len() {
+            return Vec::new();
+        }
+        if self.tabs[idx].parsed.is_none() {
+            let App { tabs, syntax, .. } = &mut *self;
+            tabs[idx].sync_syntax(syntax, "");
+        }
+        let path = self.tabs[idx].path.clone().unwrap_or_default();
+        match &self.tabs[idx].parsed {
+            Some(doc) => {
+                let source = doc.source().to_string();
+                self.syntax
+                    .symbols(doc)
+                    .into_iter()
+                    .map(|s| IndexedSymbol {
+                        line: line_of_byte(&source, s.start_byte),
+                        path: path.clone(),
+                        name: s.name,
+                        kind: s.kind,
+                        start_byte: s.start_byte,
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Word at the active caret (or the selection text when it is
+    /// a single word). `None` when the caret touches no word.
+    fn word_at_active_caret(&self) -> Option<String> {
+        let editor = &self.active_tab().editor;
+        if let Some(sel) = editor.primary_selection() {
+            if !sel.is_caret() {
+                let text = editor.buffer().slice(sel.range());
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && trimmed.chars().all(editor_core::is_word_char) {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        crate::index::word_at(
+            &editor.text(),
+            editor.primary_selection().map_or(0, |s| s.head),
+        )
+        .map(|(w, _)| w)
+    }
+
+    /// Shared definition lookup for `word` (index + tab symbols).
+    fn definition_candidates(&mut self, word: &str, tab_idx: usize) -> Vec<IndexedSymbol> {
+        self.sync_index_cache(false);
+        let current = self.symbols_for_tab(tab_idx);
+        let snapshot = self.index.as_ref().map(|h| h.snapshot().clone());
+        match &snapshot {
+            Some(snap) => definition_matches(word, Some(snap), &current),
+            None => definition_matches(word, None, &current),
+        }
+    }
+
+    /// Relative display path for picker/hover labels.
+    fn display_path(&self, path: &Path) -> String {
+        match &self.workspace_root {
+            Some(root) => path
+                .strip_prefix(root)
+                .map_or_else(|_| path.display().to_string(), |r| r.display().to_string()),
+            None => path.display().to_string(),
+        }
+    }
+
+    /// Opens the fixed-result Intel picker for definition hits.
+    fn open_definition_picker(&mut self, word: &str, defs: Vec<IndexedSymbol>) {
+        self.snippet_session = None;
+        self.preedit = None;
+        self.drag_anchor = None;
+        self.find_bar.close();
+        self.find_files.close();
+        self.chord_tracker.clear();
+        self.hover.hide();
+        self.picker.open_intel(word);
+        let items = defs
+            .into_iter()
+            .map(|d| {
+                let detail = if d.path.as_os_str().is_empty() {
+                    format!("{:?} · current file:{}", d.kind, d.line + 1)
+                } else {
+                    format!(
+                        "{:?} · {}:{}",
+                        d.kind,
+                        self.display_path(&d.path),
+                        d.line + 1
+                    )
+                };
+                PickerItem::Goto(crate::goto::GotoCandidate {
+                    label: d.name.clone(),
+                    detail,
+                    target: GotoTarget::Symbol {
+                        file: if d.path.as_os_str().is_empty() {
+                            None
+                        } else {
+                            Some(d.path.clone())
+                        },
+                        byte: d.start_byte,
+                    },
+                })
+            })
+            .collect();
+        self.picker.set_items(items);
+        self.needs_redraw = true;
+    }
+
+    /// Opens the fixed-result Intel picker for reference hits.
+    fn open_reference_picker(&mut self, hits: Vec<ReferenceHit>) {
+        self.snippet_session = None;
+        if hits.is_empty() {
+            self.notice = Some(format!("No references to “{}”", self.ref_word));
+            self.needs_redraw = true;
+            return;
+        }
+        self.notice = None;
+        self.preedit = None;
+        self.drag_anchor = None;
+        self.find_bar.close();
+        self.find_files.close();
+        self.chord_tracker.clear();
+        self.hover.hide();
+        let word = self.ref_word.clone();
+        self.picker.open_intel(&word);
+        let items = hits
+            .into_iter()
+            .map(|h| {
+                let label = format!("{}:{}", self.display_path(&h.path), h.line + 1);
+                PickerItem::Goto(crate::goto::GotoCandidate {
+                    detail: h.snippet.clone(),
+                    label,
+                    target: GotoTarget::Symbol {
+                        file: Some(h.path.clone()),
+                        byte: h.byte,
+                    },
+                })
+            })
+            .collect();
+        self.picker.set_items(items);
+        self.needs_redraw = true;
+    }
+
+    /// Goto Definition for the word at the active caret.
+    fn goto_definition_at_caret(&mut self, side_by_side: bool) {
+        self.hover.hide();
+        let Some(word) = self.word_at_active_caret() else {
+            self.notice = Some("No word at caret".to_string());
+            self.needs_redraw = true;
+            return;
+        };
+        self.goto_definition_for_word(word, side_by_side);
+    }
+
+    /// Goto Definition for an explicit word (caret or clicked):
+    /// 0 hits = notice, 1 = jump, many = Intel picker.
+    fn goto_definition_for_word(&mut self, word: String, side_by_side: bool) {
+        let tab_idx = self.active;
+        let defs = self.definition_candidates(&word, tab_idx);
+        match defs.len() {
+            0 => {
+                let building = self.index.as_ref().is_some_and(|h| h.is_building());
+                self.notice = Some(if building {
+                    format!("{word}: index still building…")
+                } else {
+                    format!("No definition for “{word}”")
+                });
+                self.needs_redraw = true;
+            }
+            1 => {
+                let def = defs.into_iter().next().expect("len 1");
+                self.notice = None;
+                let file = if def.path.as_os_str().is_empty() {
+                    None
+                } else {
+                    Some(def.path)
+                };
+                self.jump_to_symbol(file, def.start_byte, side_by_side);
+            }
+            _ => {
+                self.notice = None;
+                self.open_definition_picker(&word, defs);
+            }
+        }
+    }
+
+    /// Goto Definition for the word at char `ch` in tab `tab_idx`
+    /// (Cmd+click in the editor). Caller focuses the clicked pane
+    /// first, so `tab_idx` is the active tab.
+    fn goto_definition_at(&mut self, tab_idx: usize, ch: usize, side_by_side: bool) {
+        self.hover.hide();
+        let text = self.tabs[tab_idx].editor.text();
+        let Some((word, _)) = crate::index::word_at(&text, ch) else {
+            self.notice = Some("No word there".to_string());
+            self.needs_redraw = true;
+            return;
+        };
+        if tab_idx != self.active {
+            self.switch_tab(tab_idx);
+        }
+        self.goto_definition_for_word(word, side_by_side);
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 3: autocomplete, JSON prettify, git markers
+    // -----------------------------------------------------------------
+
+    /// Whether any text-owning overlay is open (completion never
+    /// triggers or draws then; Phase 1/2 behavior preserved).
+    fn overlay_open(&self) -> bool {
+        self.picker.is_open()
+            || self.find_bar.is_open()
+            || self.find_files.is_open()
+            || self.python_console_open()
+    }
+
+    /// Recomputes autocomplete candidates for the active tab.
+    /// Called only from `edit_active` after a text change (the
+    /// debounce: no timers, no caret-move recomputation). Shows
+    /// the popup when the caret ends a >=2-char word prefix in a
+    /// single-caret editor with no overlay/preedit; closes it on
+    /// non-identifier boundaries, multi-cursor, Esc suppression
+    /// (same word start), or right after an accept (blocked
+    /// revision). Candidate pools are cost-capped in
+    /// `completion::build_candidates`; current-file symbols are
+    /// skipped for buffers over the scan cap (their words still
+    /// contribute via the buffer-word pool).
+    fn refresh_completion(&mut self) {
+        if self.tabs.is_empty() {
+            self.completion.close();
+            return;
+        }
+        let idx = self.active.min(self.tabs.len() - 1);
+        let (text, caret, single_caret, revision, path, len_chars) = {
+            let editor = &self.tabs[idx].editor;
+            let sels = editor.selections().selections();
+            (
+                editor.text(),
+                editor.primary_selection().map_or(0, |s| s.head),
+                sels.len() == 1 && sels[0].is_caret(),
+                editor.revision(),
+                self.tabs[idx].path.clone(),
+                editor.len_chars(),
+            )
+        };
+        if self.overlay_open()
+            || self.preedit.is_some()
+            || !single_caret
+            || self.completion_blocked_revision == Some(revision)
+        {
+            self.completion.close();
+            return;
+        }
+        let Some(prefix) = word_prefix_at(&text, caret) else {
+            // Word boundary crossed: clear Esc suppression so the
+            // next word can trigger fresh.
+            self.completion.clear_dismissal();
+            self.completion.close();
+            return;
+        };
+        if prefix.text.chars().count() < crate::completion::MIN_PREFIX
+            || self.completion.is_dismissed_for(&prefix.range)
+        {
+            self.completion.close();
+            return;
+        }
+        let current_symbols = if len_chars <= crate::completion::MAX_SCAN_CHARS {
+            self.symbols_for_tab(idx)
+        } else {
+            Vec::new()
+        };
+        let snapshot = self.index.as_ref().map(|h| h.snapshot().clone());
+        let candidates = build_candidates(
+            &prefix.text,
+            &text,
+            &current_symbols,
+            snapshot.as_deref(),
+            path.as_deref(),
+        );
+        let range = prefix.range.clone();
+        self.completion.show(idx, range, candidates);
+        if self.completion.is_open() {
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Accepts completion candidate `cand_idx` for the active tab:
+    /// replaces the current word prefix as ONE undoable edit via
+    /// `apply_edits`, caret after the completion. Suppresses the
+    /// popup until the next buffer change (see field docs).
+    fn accept_completion(&mut self, cand_idx: usize) {
+        let Some((range, text, caret_after)) = self.completion.accept_edit(cand_idx) else {
+            return;
+        };
+        self.snippet_session = None;
+        let caret_set = SelectionSet::caret(caret_after);
+        let applied = self.edit_active(|e| e.apply_edits(vec![(range, text)], Some(caret_set)));
+        self.completion.close();
+        if applied {
+            self.completion_blocked_revision = Some(self.active_tab().editor.revision());
+        }
+        self.needs_redraw = true;
+    }
+
+    /// F12 from the popup: definition peek for the selected
+    /// candidate (side-by-side via `jump_to_symbol` when a split
+    /// is on; without a split it opens in the focused pane).
+    /// Buffer-word candidates fall back to the Phase 3 definition
+    /// action for their name.
+    fn completion_definition_peek(&mut self) {
+        let Some(cand) = self.completion.selected().cloned() else {
+            return;
+        };
+        self.completion.close();
+        let side_by_side = self.split.is_some();
+        match cand.definition {
+            Some(def) => {
+                self.notice = None;
+                let file = if def.path.as_os_str().is_empty() {
+                    None
+                } else {
+                    Some(def.path)
+                };
+                self.jump_to_symbol(file, def.start_byte, side_by_side);
+            }
+            None => self.goto_definition_for_word(cand.name.clone(), side_by_side),
+        }
+    }
+
+    /// Prettify JSON (palette): formats the primary selection when
+    /// non-empty, else the whole buffer, as ONE undoable edit.
+    /// Invalid JSON leaves the buffer untouched and reports a
+    /// non-fatal status-bar notice.
+    fn prettify_json_active(&mut self) {
+        let editor = &self.active_tab().editor;
+        let whole_range = 0..editor.len_chars();
+        let (range, slice, is_whole) = match editor.primary_selection() {
+            Some(sel) if !sel.is_caret() && sel.end() > sel.start() => {
+                (sel.range(), editor.buffer().slice(sel.range()), false)
+            }
+            _ => (whole_range, editor.text(), true),
+        };
+        let formatted = if is_whole {
+            prettify_json_document(&slice)
+        } else {
+            prettify_json(&slice)
+        };
+        match formatted {
+            Err(msg) => {
+                self.notice = Some(format!("Prettify JSON: {msg}"));
+                self.needs_redraw = true;
+            }
+            Ok(new_text) => {
+                if new_text == slice {
+                    self.notice = Some("JSON already formatted".to_string());
+                    self.needs_redraw = true;
+                    return;
+                }
+                let caret = SelectionSet::caret(range.start + new_text.chars().count());
+                let applied =
+                    self.edit_active(|e| e.apply_edits(vec![(range, new_text)], Some(caret)));
+                if applied {
+                    // The prettify edit itself must not pop
+                    // autocomplete at the new caret (e.g. after a
+                    // trailing `true`); suppress until next edit.
+                    self.completion.close();
+                    self.completion_blocked_revision = Some(self.active_tab().editor.revision());
+                    self.notice = Some("JSON prettified".to_string());
+                }
+                self.needs_redraw = true;
+            }
+        }
+    }
+
+    /// Refreshes git branch + sidebar statuses synchronously via
+    /// the system git CLI (fast and bounded; see `gitstatus`
+    /// module docs). Called on sidebar open and tab switch;
+    /// degrades silently without git/repo.
+    fn refresh_git(&mut self) {
+        let Some(root) = self.workspace_root.clone() else {
+            return;
+        };
+        self.git_info = query_git(&root);
+        self.git_canonical = self
+            .git_info
+            .statuses
+            .iter()
+            .map(|(p, s)| (std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()), *s))
+            .collect();
+        self.git_lookup_cache.clear();
+        self.needs_redraw = true;
+    }
+
+    /// Git status for a sidebar row path: exact match, then
+    /// workspace-relative -> repo-root join, then canonical path.
+    /// Memoized per refresh (see `git_lookup_cache`).
+    fn git_status_for(&mut self, path: &Path) -> Option<GitFileStatus> {
+        if let Some(cached) = self.git_lookup_cache.get(path) {
+            return *cached;
+        }
+        let found = self.git_status_for_uncached(path);
+        self.git_lookup_cache.insert(path.to_path_buf(), found);
+        found
+    }
+
+    fn git_status_for_uncached(&self, path: &Path) -> Option<GitFileStatus> {
+        if self.git_info.statuses.is_empty() {
+            return None;
+        }
+        if let Some(st) = self.git_info.status_for(path) {
+            return Some(st);
+        }
+        if let (Some(root), Some(base)) = (&self.workspace_root, &self.git_info.root) {
+            if let Ok(rel) = path.strip_prefix(root) {
+                if let Some(st) = self.git_info.status_for(&base.join(rel)) {
+                    return Some(st);
+                }
+            }
+        }
+        let canon = std::fs::canonicalize(path).ok()?;
+        self.git_canonical.get(&canon).copied()
+    }
+
+    /// Goto References for the word at the active caret: buffer
+    /// hits now, disk hits from a worker search (capped).
+    fn goto_references_at_caret(&mut self) {
+        self.hover.hide();
+        let Some(word) = self.word_at_active_caret() else {
+            self.notice = Some("No word at caret".to_string());
+            self.needs_redraw = true;
+            return;
+        };
+        self.sync_index_cache(false);
+        self.ref_word = word.clone();
+        // Buffer hits (covers unsaved edits); the active file is
+        // excluded from the disk search when dirty to avoid stale
+        // offsets duplicating these.
+        let active_path = self.active_tab().path.clone();
+        let active_dirty = self.active_tab().editor.is_dirty();
+        let buffer_text = self.active_tab().editor.text();
+        self.ref_buffer_hits = match &active_path {
+            Some(p) => collect_references_in_text(
+                p,
+                &buffer_text,
+                &word,
+                crate::index::MAX_REFERENCE_RESULTS,
+            ),
+            None => Vec::new(),
+        };
+        let mut files: Vec<PathBuf> = if self.workspace_files.is_empty() {
+            active_path.clone().into_iter().collect()
+        } else {
+            self.workspace_files.clone()
+        };
+        if let (Some(p), true) = (&active_path, active_dirty) {
+            files.retain(|f| !Self::paths_same_file(f, p));
+        }
+        self.notice = Some(format!("Searching references for “{word}”…"));
+        self.ref_rx = Some(spawn_reference_search(
+            files,
+            word,
+            crate::index::MAX_REFERENCE_RESULTS,
+        ));
+        self.needs_redraw = true;
+    }
+
+    /// Builds the hover popup for the dwelling word (called when
+    /// the tracker reports readiness). On a miss it just drops
+    /// the pending word so it does not retry every frame.
+    fn build_hover_popup_now(&mut self) {
+        let Some((word, tab_idx, _, x, y)) = self
+            .hover
+            .pending()
+            .map(|(w, t, c, x, y)| (w.to_string(), t, c, x, y))
+        else {
+            return;
+        };
+        if tab_idx >= self.tabs.len() {
+            self.hover.clear_pending();
+            return;
+        }
+        let defs = self.definition_candidates(&word, tab_idx);
+        let Some(def) = defs.into_iter().next() else {
+            self.hover.clear_pending();
+            return;
+        };
+        // Context: the open buffer when the definition lives in
+        // one, else that single indexed file (<=256KB by index cap).
+        let context = if let Some(open_idx) =
+            self.tabs.iter().position(|t| match (&t.path, &def.path) {
+                (Some(p), d) if !d.as_os_str().is_empty() => Self::paths_same_file(p, d),
+                _ => false,
+            }) {
+            definition_context(&self.tabs[open_idx].editor.text(), def.line, 3)
+        } else if def.path.as_os_str().is_empty() {
+            definition_context(&self.tabs[tab_idx].editor.text(), def.line, 3)
+        } else {
+            match crate::index::read_indexed_file(&def.path) {
+                Some(text) => definition_context(&text, def.line, 3),
+                None => Vec::new(),
+            }
+        };
+        let display = if def.path.as_os_str().is_empty() {
+            "current file".to_string()
+        } else {
+            self.display_path(&def.path)
+        };
+        let popup = build_hover_popup(&word, &def, &display, context, x, y, tab_idx);
+        self.hover.show(popup);
+        self.needs_redraw = true;
+    }
+
+    /// Switches to tab `idx` (bounds-checked), resetting scroll.
+    /// With a split, the focused pane takes the tab (or focus
+    /// moves to the other pane when it already shows `idx`); the
+    /// unfocused pane is untouched. Single-pane: unchanged.
+    fn switch_tab(&mut self, idx: usize) {
+        self.snippet_session = None;
+        if idx >= self.tabs.len() {
+            self.needs_redraw = true;
+            return;
+        }
+        self.completion.close();
+        if self.spell_enabled {
+            self.refresh_spell_tab(idx);
+        }
+        if idx != self.active {
+            self.refresh_git();
+        }
+        if let Some(mut split) = self.split {
+            if split.is_other_tab(idx) {
+                self.focus_pane(!split.focus_right);
+                return;
+            }
+            if idx == self.active {
+                self.needs_redraw = true;
+                return;
+            }
+            split.set_focused_tab(idx);
+            self.split = Some(split);
+            self.active = idx;
+            self.preedit = None;
+            if split.focus_right {
+                self.right_scroll_y = 0.0;
+            } else {
+                self.scroll_y = 0.0;
+            }
+            self.ensure_caret_visible();
+            self.refresh_find_matches();
+            self.needs_redraw = true;
+            self.update_title();
+            return;
+        }
+        if idx == self.active {
+            self.needs_redraw = true;
+            return;
+        }
+        self.active = idx;
+        self.preedit = None;
+        self.scroll_y = 0.0;
+        self.ensure_caret_visible();
+        self.refresh_find_matches();
+        self.needs_redraw = true;
+        self.update_title();
+    }
+
+    /// Opens `path` as a new tab, or switches to its existing tab
+    /// (path equality, then canonical equality).
+    fn open_or_switch(&mut self, path: &Path) {
+        let canonical = std::fs::canonicalize(path).ok();
+        let existing = self.tabs.iter().position(|t| match &t.path {
+            Some(p) => {
+                p == path
+                    || (canonical.is_some()
+                        && std::fs::canonicalize(p).ok().as_ref() == canonical.as_ref())
+            }
+            None => false,
+        });
+        if let Some(idx) = existing {
+            self.switch_tab(idx);
+            return;
+        }
+        self.tabs.push(Tab::new(Some(path.to_path_buf())));
+        self.active = self.tabs.len() - 1;
+        self.completion.close();
+        self.refresh_git();
+        let idx = self.active;
+        let App { tabs, syntax, .. } = &mut *self;
+        tabs[idx].sync_syntax(syntax, "");
+        // New tab opens in the focused pane; the other pane (if
+        // split) keeps its tab and scroll.
+        if let Some(mut split) = self.split {
+            split.set_focused_tab(idx);
+            self.split = Some(split);
+            if split.focus_right {
+                self.right_scroll_y = 0.0;
+            } else {
+                self.scroll_y = 0.0;
+            }
+        } else {
+            self.scroll_y = 0.0;
+        }
+        self.refresh_find_matches();
+        self.needs_redraw = true;
+        self.update_title();
+    }
+
+    /// Places a caret at a UTF-8 byte offset in the active buffer.
+    fn jump_to_byte(&mut self, byte: usize) {
+        let at = self.active_tab().editor.buffer().byte_to_char_clamped(byte);
+        self.move_active(|e| e.set_selection(Selection::caret(at)));
+    }
+
+    /// Places a caret at the start of 1-based `line` (clamped).
+    fn jump_to_line(&mut self, line: usize) {
+        let buffer = self.active_tab().editor.buffer();
+        let idx = line
+            .saturating_sub(1)
+            .min(buffer.len_lines().saturating_sub(1));
+        let at = buffer.line_to_char(idx);
+        self.move_active(|e| e.set_selection(Selection::caret(at)));
+    }
+
+    /// Adjusts the focused pane's scroll so the primary caret's
+    /// line is in view (the left/single pane normally, the right
+    /// pane when the split's right pane is focused).
+    fn ensure_caret_visible(&mut self) {
+        let line_h = self.line_height();
+        let (_, height) = self.size_phys;
+        let viewport = (height as f32
+            - TAB_BAR_H * self.scale as f32
+            - self.find_bar_height()
+            - self.picker_height()
+            - self.find_files_height()
+            - self.python_console_height()
+            - line_h)
+            .max(line_h);
+        let (caret_line, _) = {
+            let editor = &self.active_tab().editor;
+            let head = editor.primary_selection().map_or(0, |s| s.head);
+            editor.buffer().char_to_line_col(head)
+        };
+        let top = caret_line as f32 * line_h;
+        let scroll = if self.focus_right_pane() {
+            &mut self.right_scroll_y
+        } else {
+            &mut self.scroll_y
+        };
+        if top < *scroll {
+            *scroll = top;
+        } else if top + line_h > *scroll + viewport {
+            *scroll = top + line_h - viewport;
+        }
+        *scroll = scroll.max(0.0);
+    }
+
+    /// Whether the split's right pane is the focused pane (false
+    /// in single-pane mode, where `scroll_y`/`active` behave
+    /// exactly as before panels existed).
+    fn focus_right_pane(&self) -> bool {
+        self.split.is_some_and(|s| s.focus_right)
+    }
+
+    /// Sidebar width in physical px: the full logical width when
+    /// the window can afford it, half the window when very narrow,
+    /// 0 when closed. Used by every layout/mouse path so the text
+    /// area offset is always consistent.
+    fn sidebar_width_phys(&self) -> f32 {
+        if self.zen || !self.sidebar.is_open() {
+            return 0.0;
+        }
+        let (w, _) = self.size_phys;
+        let scale = self.scale as f32;
+        let window_logical = w as f32 / scale.max(0.01);
+        let logical = if window_logical < MIN_WINDOW_LOGICAL_FOR_SIDEBAR {
+            (window_logical * 0.5).max(0.0)
+        } else {
+            SIDEBAR_W_LOGICAL.min(window_logical)
+        };
+        logical * scale
+    }
+
+    /// Whether the minimap strip is currently shown (wide enough
+    /// window after the sidebar; see `panels::minimap_visible`).
+    fn minimap_is_visible(&self) -> bool {
+        if self.zen {
+            return false;
+        }
+        let (w, _) = self.size_phys;
+        let scale = self.scale as f32;
+        if scale <= 0.0 || w == 0 {
+            return false;
+        }
+        minimap_visible(w as f32 / scale, self.sidebar_width_phys() / scale)
+    }
+
+    /// Minimap strip width in physical px.
+    fn minimap_width_phys(&self) -> f32 {
+        MINIMAP_W_LOGICAL * self.scale as f32
+    }
+
+    /// Toggles Distraction-Free (Zen) mode (`Shift+F11` / palette):
+    /// borderless fullscreen, chrome hidden, focused pane centred
+    /// (with a split on, only the focused pane shows, full column
+    /// width). Entering closes the find bar/picker/find-files
+    /// overlays; overlays opened while in Zen remain usable. If
+    /// the platform ignores the fullscreen request the centred,
+    /// chrome-hidden column still applies windowed.
+    fn toggle_zen(&mut self) {
+        self.zen = !self.zen;
+        self.column_drag = None;
+        self.drag_anchor = None;
+        if self.zen {
+            self.find_bar.close();
+            self.picker.close();
+            self.find_files.close();
+            self.completion.close();
+            self.hover.hide();
+            self.preedit = None;
+            self.chord_tracker.clear();
+            self.notice = Some("Distraction Free - Shift+F11 or Esc to exit".to_string());
+        }
+        if let Some(window) = &self.window {
+            window.set_fullscreen(if self.zen {
+                Some(Fullscreen::Borderless(None))
+            } else {
+                None
+            });
+        }
+        self.needs_redraw = true;
+        self.request_redraw();
+    }
+
+    /// Toggles spell checking (palette). With no dictionary
+    /// found, stays enabled but highlights nothing and shows a
+    /// "no dictionary" notice (never a fake clean result).
+    fn toggle_spellcheck(&mut self) {
+        self.spell_enabled = !self.spell_enabled;
+        if self.spell_enabled {
+            if self.spell_dict.is_none() {
+                self.notice = Some(
+                    "Spellcheck: no dictionary found (looked in data/dict/en_US.dic, \
+                     /usr/share/hunspell, /opt/homebrew/share/hunspell, .editor/dict/*.dic)"
+                        .to_string(),
+                );
+            } else {
+                for idx in 0..self.tabs.len() {
+                    self.refresh_spell_tab(idx);
+                }
+            }
+        } else {
+            for tab in &mut self.tabs {
+                tab.spell_misspellings.clear();
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Recomputes one tab's misspellings (capped synchronous
+    /// pass): whole buffer for PlainText/Markdown, otherwise
+    /// only comment/string highlight scopes (the documented
+    /// approximation — tree-sitter spans, so prose inside those
+    /// scopes is checked and identifiers elsewhere are not).
+    fn refresh_spell_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if !self.spell_enabled || self.spell_dict.is_none() {
+            self.tabs[idx].spell_misspellings.clear();
+            return;
+        }
+        let (text, scopes, over_cap) = {
+            let tab = &self.tabs[idx];
+            let text = tab.editor.text();
+            if !crate::spell::within_check_cap(text.len()) {
+                (String::new(), None, true)
+            } else {
+                let scopes = match tab.language {
+                    LanguageId::PlainText | LanguageId::Markdown => None,
+                    _ => Some(
+                        tab.spans
+                            .iter()
+                            .filter(|s| s.scope.contains("comment") || s.scope.contains("string"))
+                            .map(|s| {
+                                let buffer = tab.editor.buffer();
+                                buffer.byte_to_char_clamped(s.start)
+                                    ..buffer.byte_to_char_clamped(s.end)
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                };
+                (text, scopes, false)
+            }
+        };
+        if over_cap {
+            self.tabs[idx].spell_misspellings.clear();
+            return;
+        }
+        let found = match &self.spell_dict {
+            Some(dict) => crate::spell::misspellings(&text, dict, scopes.as_deref()),
+            None => Vec::new(),
+        };
+        self.tabs[idx].spell_misspellings = found;
+    }
+
+    /// Fixes the misspelling at the caret (or the next one after
+    /// it, wrapping) with the best dictionary suggestion and the
+    /// original word's casing. With no suggestion the word is
+    /// selected and a notice says so.
+    fn fix_spelling(&mut self) {
+        if self.spell_dict.is_none() {
+            self.notice = Some("Spellcheck: no dictionary found".to_string());
+            self.needs_redraw = true;
+            return;
+        }
+        self.spell_enabled = true;
+        let active = self.active.min(self.tabs.len().saturating_sub(1));
+        self.refresh_spell_tab(active);
+        let caret = self
+            .active_tab()
+            .editor
+            .primary_selection()
+            .map_or(0, |s| s.head);
+        let list = self.tabs[active].spell_misspellings.clone();
+        let target = list
+            .iter()
+            .find(|m| caret >= m.char_range.start && caret <= m.char_range.end)
+            .or_else(|| list.iter().find(|m| m.char_range.start >= caret))
+            .or_else(|| list.first());
+        let Some(target) = target else {
+            self.notice = Some("Spellcheck: no misspellings".to_string());
+            self.needs_redraw = true;
+            return;
+        };
+        let dict = self.spell_dict.clone().unwrap_or_default();
+        let sugg = crate::spell::suggestions(&target.word, &dict)
+            .into_iter()
+            .next();
+        let range = target.char_range.clone();
+        let word = target.word.clone();
+        match sugg {
+            Some(sugg) => {
+                let replacement = crate::spell::apply_case_pattern(&word, &sugg);
+                self.active_tab_mut()
+                    .editor
+                    .set_selection(Selection::new(range.start, range.end));
+                self.edit_active(|e| e.replace_selection(&replacement));
+                self.notice = Some(format!("Fixed {word} -> {replacement}"));
+            }
+            None => {
+                self.active_tab_mut()
+                    .editor
+                    .set_selection(Selection::new(range.start, range.end));
+                self.notice = Some(format!("Spellcheck: no suggestion for {word}"));
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Toggles the sidebar (`Cmd+K, Cmd+B` / palette). Opening
+    /// lazily walks the workspace root once.
+    fn toggle_sidebar(&mut self) {
+        let open = self.sidebar.toggle();
+        if open {
+            self.ensure_sidebar_entries();
+            self.refresh_git();
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Walks the workspace root once (ignore crate, caps in
+    /// `panels`) and builds the sidebar tree rows.
+    fn ensure_sidebar_entries(&mut self) {
+        if self.sidebar_built {
+            return;
+        }
+        self.sidebar_built = true;
+        let Some(root) = self.workspace_root.clone() else {
+            return;
+        };
+        let listing = collect_listing(&root, MAX_SIDEBAR_LISTING);
+        self.sidebar_entries = build_sidebar_entries(&root, &listing, MAX_SIDEBAR_ENTRIES);
+    }
+
+    /// Toggles the vertical split (`Cmd+Alt+Backslash` / palette).
+    /// Opening shows the next distinct tab on the right; with only
+    /// one tab open it is a no-op (same-file clones are deferred).
+    /// Closing keeps the focused pane's tab active at its scroll.
+    fn toggle_split(&mut self) {
+        match self.split {
+            Some(split) => {
+                if split.focus_right {
+                    self.scroll_y = self.right_scroll_y;
+                }
+                self.split = None;
+                self.right_scroll_y = 0.0;
+            }
+            None => {
+                let Some(right) = other_tab_choice(self.tabs.len(), self.active) else {
+                    self.needs_redraw = true;
+                    return;
+                };
+                self.split = Some(SplitPanes::new(self.active, right));
+                self.right_scroll_y = 0.0;
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Focuses one pane of the split (also used for Cmd+click-tab
+    /// routing): syncs `active` to that pane's tab so all existing
+    /// active-tab helpers route to the focused pane unchanged.
+    fn focus_pane(&mut self, right: bool) {
+        let Some(split) = self.split.as_mut() else {
+            return;
+        };
+        if split.focus_right == right {
+            return;
+        }
+        split.focus_right = right;
+        self.completion.close();
+        self.active = split.focused();
+        self.preedit = None;
+        self.last_click = None;
+        self.drag_anchor = None;
+        self.drag_tab = None;
+        self.ensure_caret_visible();
+        self.refresh_find_matches();
+        self.needs_redraw = true;
+        self.update_title();
+    }
+
+    /// Opens tab `idx` in the *other* pane (Cmd+click a tab):
+    /// turns the split on when it was off (current tab stays on
+    /// the left, focused), otherwise replaces the unfocused pane.
+    /// Focus never moves.
+    fn open_tab_in_other_pane(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        match self.split {
+            None => {
+                if idx == self.active {
+                    return;
+                }
+                self.split = Some(SplitPanes::new(self.active, idx));
+                self.right_scroll_y = 0.0;
+            }
+            Some(mut split) => {
+                if split.is_focused_tab(idx) || split.is_other_tab(idx) {
+                    return;
+                }
+                if split.focus_right {
+                    split.left = idx;
+                    self.scroll_y = 0.0;
+                } else {
+                    split.right = idx;
+                    self.right_scroll_y = 0.0;
+                }
+                self.split = Some(split);
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Minimap click/drag: moves the focused pane's caret to the
+    /// start of `line` and centers that line in the viewport.
+    fn jump_minimap_to_line(&mut self, line: usize) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let line_h = self.line_height();
+        let total = self.active_tab().editor.buffer().len_lines();
+        let line = line.min(total.saturating_sub(1));
+        let at = self.active_tab().editor.buffer().line_to_char(line);
+        self.move_active(|e| {
+            e.set_selection(Selection::caret(at));
+        });
+        let scroll = scroll_to_center_line(line, line_h, self.text_height, total);
+        if self.focus_right_pane() {
+            self.right_scroll_y = scroll;
+        } else {
+            self.scroll_y = scroll;
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Applies a minimap pointer position (physical px) as a jump.
+    fn apply_minimap_point(&mut self, y: f32) {
+        let Some((_, ry, _, rh)) = self.minimap_rect else {
+            return;
+        };
+        let total = self.active_tab().editor.buffer().len_lines();
+        let line = line_at_minimap_y(y - ry, rh, &self.minimap_sampling, total);
+        self.jump_minimap_to_line(line);
+    }
+
+    /// Opens a fresh untitled tab and activates it in the focused
+    /// pane (split-aware, like other opens), clearing any overlay.
+    fn new_tab(&mut self) {
+        self.snippet_session = None;
+        self.preedit = None;
+        self.drag_anchor = None;
+        self.drag_tab = None;
+        self.column_drag = None;
+        self.completion.close();
+        self.hover.hide();
+        self.picker.close();
+        self.find_bar.close();
+        self.find_files.close();
+        self.close_python_console();
+        self.chord_tracker.clear();
+        self.tabs.push(Tab::new(None));
+        self.active = self.tabs.len() - 1;
+        let idx = self.active;
+        let App { tabs, syntax, .. } = &mut *self;
+        tabs[idx].sync_syntax(syntax, "");
+        // New tab opens in the focused pane; the other pane (if
+        // split) keeps its tab and scroll.
+        let split_focus_right = self.split.is_some_and(|s| s.focus_right);
+        if let Some(mut split) = self.split {
+            split.set_focused_tab(idx);
+            self.split = Some(split);
+        }
+        if split_focus_right {
+            self.right_scroll_y = 0.0;
+        } else {
+            self.scroll_y = 0.0;
+        }
+        self.refresh_find_matches();
+        self.needs_redraw = true;
+        self.update_title();
+    }
+
+    /// Spawns a new editor window as a separate process (see
+    /// [`spawn_child_window`]). Spawn failure is a status notice,
+    /// never a panic.
+    fn new_window(&mut self) {
+        match std::env::current_exe() {
+            Ok(exe) => match spawn_child_window(&exe, self.data_dir.as_deref()) {
+                Ok(mut child) => {
+                    // Reap the child without blocking the UI thread
+                    // so it cannot linger as a zombie.
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    self.notice = Some("Opened new window".to_string());
+                }
+                Err(e) => {
+                    self.notice = Some(format!("Could not open new window: {e}"));
+                }
+            },
+            Err(e) => {
+                self.notice = Some(format!("Could not open new window: {e}"));
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Saves the active tab. Untitled buffers go through the native
+    /// save dialog; every outcome ends in a visible status notice.
+    fn save_active(&mut self) {
+        self.save_inner(false);
+    }
+
+    /// Saves the active tab under a new path, always via the native
+    /// save dialog (even for pathed buffers).
+    fn save_as_active(&mut self) {
+        self.save_inner(true);
+    }
+
+    /// Shows the native save dialog for the active tab, titled with
+    /// the buffer name and proposing its current directory/file name
+    /// when it has a path. `None` = the user cancelled.
+    fn pick_save_path(&self) -> Option<PathBuf> {
+        let tab = self.active_tab();
+        let mut dialog = rfd::FileDialog::new().set_title(tab.title());
+        if let Some(existing) = &tab.path {
+            if let Some(parent) = existing.parent() {
+                if !parent.as_os_str().is_empty() {
+                    dialog = dialog.set_directory(parent);
+                }
+            }
+            if let Some(name) = existing.file_name() {
+                dialog = dialog.set_file_name(name.to_string_lossy().into_owned());
+            }
+        }
+        dialog.save_file()
+    }
+
+    /// Shared save implementation. `force_dialog` (Save As) opens
+    /// the dialog even for pathed buffers; otherwise only untitled
+    /// buffers need it. Cancelling leaves the buffer untouched
+    /// (the trailing-whitespace trim runs only once a path exists).
+    /// A successful write to a new path adopts the path, re-detects
+    /// the language from it, and re-parses. Every outcome — saved,
+    /// cancelled, failed — posts its notice via
+    /// [`save_outcome_notice`].
+    fn save_inner(&mut self, force_dialog: bool) {
+        let current_path = self.active_tab().path.clone();
+        let path = if force_dialog || current_path.is_none() {
+            match self.pick_save_path() {
+                Some(chosen) => chosen,
+                None => {
+                    self.notice = Some(save_outcome_notice(&SaveOutcome::Cancelled));
+                    self.needs_redraw = true;
+                    return;
+                }
+            }
+        } else {
+            current_path
+                .clone()
+                .expect("pathed when no dialog is forced")
+        };
+        let is_new_path = current_path.as_ref() != Some(&path);
+        let edits = trailing_whitespace_edits(&self.active_tab().editor);
+        if !edits.is_empty() {
+            self.edit_active(|e| e.apply_edits(edits, None));
+        }
+        let text = self.active_tab().editor.text();
+        match std::fs::write(&path, &text) {
+            Ok(()) => {
+                // Incremental index: re-parse this file on the
+                // worker from the just-saved buffer text.
+                if let Some(handle) = &self.index {
+                    handle.mark_dirty(&path, &text);
+                }
+                if is_new_path {
+                    // Adopt the chosen path and the language it
+                    // implies; drop the parse tree so the next sync
+                    // is a full parse under the new language.
+                    let idx = self.active.min(self.tabs.len() - 1);
+                    let App { tabs, syntax, .. } = &mut *self;
+                    tabs[idx].path = Some(path.clone());
+                    tabs[idx].language = LanguageId::from_path(&path);
+                    tabs[idx].parsed = None;
+                    tabs[idx].spans.clear();
+                    let text_now = tabs[idx].editor.text();
+                    tabs[idx].sync_syntax_text(syntax, &text_now, "");
+                    if self.spell_enabled {
+                        self.refresh_spell_tab(idx);
+                    }
+                }
+                self.active_tab_mut().editor.mark_saved();
+                self.notice = Some(save_outcome_notice(&SaveOutcome::Saved(path)));
+                self.needs_redraw = true;
+                self.update_title();
+            }
+            Err(e) => {
+                eprintln!("editor-ui: could not save {}: {e}", path.display());
+                self.notice = Some(save_outcome_notice(&SaveOutcome::Failed(
+                    path,
+                    e.to_string(),
+                )));
+                self.needs_redraw = true;
+            }
+        }
+    }
+
+    /// Opens the Select Language picker (status-bar language click /
+    /// palette command): an Intel-kind fixed list of every language,
+    /// pre-selected on the active tab's current language.
+    fn open_language_picker(&mut self) {
+        self.snippet_session = None;
+        self.preedit = None;
+        self.drag_anchor = None;
+        self.find_bar.close();
+        self.find_files.close();
+        self.close_python_console();
+        self.chord_tracker.clear();
+        self.hover.hide();
+        self.completion.close();
+        let current = self.active_tab().language;
+        self.picker.open_intel("");
+        self.picker.set_items(language_picker_items(current));
+        if let Some(pos) = crate::goto::ALL_LANGUAGES
+            .iter()
+            .position(|&l| l == current)
+        {
+            self.picker.select(pos);
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Applies a language override to the active tab: sets its
+    /// language, re-parses the buffer under it (refreshing spans
+    /// and spellcheck state), and posts the notice.
+    fn set_active_language(&mut self, language: LanguageId) {
+        let idx = self.active.min(self.tabs.len() - 1);
+        let text = self.tabs[idx].editor.text();
+        let App { tabs, syntax, .. } = &mut *self;
+        tabs[idx].language = language;
+        tabs[idx].parsed = None;
+        tabs[idx].spans.clear();
+        tabs[idx].sync_syntax_text(syntax, &text, "");
+        if self.spell_enabled {
+            self.refresh_spell_tab(idx);
+        }
+        self.refresh_find_matches();
+        self.notice = Some(format!("Language: {}", language_name(language)));
+        self.needs_redraw = true;
+        self.update_title();
+    }
+
+    /// Opens the Select Theme picker (palette command): an
+    /// Intel-kind fixed list of Auto/Dark/Light, the bundled
+    /// Sublime themes, and any user themes found in `themes/`,
+    /// pre-selected on the current theme setting.
+    fn open_theme_picker(&mut self) {
+        self.snippet_session = None;
+        self.preedit = None;
+        self.drag_anchor = None;
+        self.find_bar.close();
+        self.find_files.close();
+        self.close_python_console();
+        self.chord_tracker.clear();
+        self.hover.hide();
+        self.completion.close();
+        let choices =
+            crate::theme::theme_choices(self.data_dir.as_deref(), self.workspace_root.as_deref());
+        let items = crate::goto::theme_picker_items(&choices, &self.theme_name);
+        let selected = choices
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(self.theme_name.trim()));
+        self.picker.open_intel("");
+        self.picker.set_items(items);
+        if let Some(pos) = selected {
+            self.picker.select(pos);
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Applies a theme setting chosen in the theme picker:
+    /// resolves it live (`"auto"` against the current window
+    /// appearance), then persists the setting name into
+    /// `settings.json`. A persistence failure still leaves the
+    /// theme applied for the session, with the failure folded
+    /// into the status-bar notice.
+    fn apply_theme_setting(&mut self, theme_name: &str, label: &str) {
+        let name = theme_name.trim();
+        self.theme_auto = name.eq_ignore_ascii_case("auto");
+        let (theme, notice) = if self.theme_auto {
+            let from_window = self.window.as_ref().map(|window| match window.theme() {
+                Some(winit::window::Theme::Light) => Theme::light(),
+                _ => Theme::dark(),
+            });
+            (from_window.unwrap_or_else(Theme::dark), None)
+        } else {
+            resolve_theme(
+                name,
+                self.data_dir.as_deref(),
+                self.workspace_root.as_deref(),
+            )
+        };
+        self.theme = theme;
+        self.theme_name = name.to_string();
+        let save_error = match &self.data_dir {
+            Some(dir) => crate::theme::persist_theme_name(dir, name).err(),
+            None => None,
+        };
+        let mut text = notice.unwrap_or_else(|| format!("Theme: {label}"));
+        if let Some(err) = save_error {
+            text.push_str(&format!(" (theme not saved: {err})"));
+        }
+        self.notice = Some(text);
+        self.needs_redraw = true;
+    }
+
+    /// Closes tab `idx`; closing the last tab leaves a fresh untitled
+    /// buffer so the window never has zero tabs. Split pane
+    /// indices are remapped; the split ends when it can no longer
+    /// show two distinct tabs.
+    fn close_tab(&mut self, idx: usize) {
+        self.snippet_session = None;
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            self.tabs.push(Tab::new(None));
+        }
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        } else if idx < self.active {
+            self.active -= 1;
+        }
+        if let Some(split) = self.split {
+            self.split = remap_after_close(split, idx, self.tabs.len(), self.active);
+            if self.split.is_none() && split.focus_right {
+                self.scroll_y = self.right_scroll_y;
+                self.right_scroll_y = 0.0;
+            } else if let Some(s2) = self.split {
+                // Keep `active` mirroring the focused pane.
+                self.active = s2.focused();
+            }
+        }
+        self.preedit = None;
+        self.picker.close();
+        self.find_files.close();
+        self.chord_tracker.clear();
+        self.drag_anchor = None;
+        self.drag_tab = None;
+        self.column_drag = None;
+        self.minimap_drag = false;
+        self.refresh_find_matches();
+        self.needs_redraw = true;
+        self.update_title();
+    }
+
+    fn request_redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+}
+
+impl App {
+    /// Draws the bottom Python console panel above the status bar:
+    /// output lines (tail that fits) over a `>>>` input row reusing
+    /// the find-bar field rendering. No-op while closed (and in
+    /// Zen / no-`python` builds).
+    #[cfg(feature = "python")]
+    fn draw_python_console(
+        &mut self,
+        quads: &mut Quads,
+        line_buffer: &mut Buffer,
+        width: f32,
+        height: f32,
+        status_h: f32,
+    ) {
+        self.py_console_rect = None;
+        self.py_console_input_rect = None;
+        if !self.py_console.is_open() || self.zen {
+            return;
+        }
+        let console_h = self.python_console_height();
+        if console_h <= 0.0 || width <= 0.0 {
+            return;
+        }
+        let theme = self.theme;
+        let line_h = self.line_height();
+        let pad = self.padding();
+        let scale = self.scale as f32;
+        let cw = self.char_width.max(1.0);
+        let top = height - status_h - console_h;
+        self.py_console_rect = Some((0.0, top, width, console_h));
+        quads.rect(
+            0.0,
+            top,
+            width,
+            console_h,
+            theme.rgba(theme.chrome_background),
+        );
+        quads.rect(0.0, top, width, scale.max(1.0), theme.rgba(theme.accent));
+        let default_attrs = self.default_attrs();
+        let fg = Color::rgb(
+            theme.foreground[0],
+            theme.foreground[1],
+            theme.foreground[2],
+        );
+        let total_rows = (console_h / line_h) as usize;
+        let output_rows = total_rows.saturating_sub(1);
+        let visible: Vec<String> = self.py_console.visible_output(output_rows).to_vec();
+        for (i, line) in visible.iter().enumerate() {
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(line.clone(), fg)],
+                &default_attrs,
+                pad,
+                top + i as f32 * line_h,
+                width - pad * 2.0,
+                line_h,
+                None,
+            );
+        }
+        let input = self.py_console.input().clone();
+        let input_y = top + console_h - line_h;
+        let prompt = ">>>";
+        let prompt_w = prompt.chars().count() as f32 * cw + pad * 0.4;
+        let field_x = pad * 0.5 + prompt_w;
+        draw_segments(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &[(prompt.to_string(), fg)],
+            &default_attrs,
+            pad * 0.5,
+            input_y,
+            prompt_w,
+            line_h,
+            None,
+        );
+        let field_w = (width - field_x - pad * 0.5).max(cw * 6.0);
+        self.py_console_window_start = bar_field(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &default_attrs,
+            &theme,
+            field_x,
+            input_y,
+            field_w,
+            line_h,
+            pad,
+            cw,
+            scale,
+            &input,
+            true,
+            "rustedit expression — Enter evaluates, Esc closes",
+        );
+        self.py_console_input_rect = Some((field_x, input_y, field_w, line_h));
+    }
+
+    #[cfg(not(feature = "python"))]
+    fn draw_python_console(
+        &mut self,
+        _quads: &mut Quads,
+        _line_buffer: &mut Buffer,
+        _width: f32,
+        _height: f32,
+        _status_h: f32,
+    ) {
+    }
+
+    /// Clicks in the console panel: the input row focuses + places
+    /// its caret by x; output rows are inert. Always consumed.
+    #[cfg(feature = "python")]
+    fn on_py_console_mouse_down(&mut self, x: f64, y: f64) {
+        self.preedit = None;
+        self.drag_anchor = None;
+        let (xf, yf) = (x as f32, y as f32);
+        if let Some((rx, ry, rw, rh)) = self.py_console_input_rect {
+            if xf >= rx && xf < rx + rw && yf >= ry && yf < ry + rh {
+                let text_x = rx + self.padding() * 0.4;
+                let offset = ((xf - text_x) / self.char_width.max(1.0)).round();
+                let caret = if offset <= 0.0 {
+                    self.py_console_window_start
+                } else {
+                    self.py_console_window_start + offset as usize
+                };
+                let len = self.py_console.input().text().chars().count();
+                self.py_console.input_mut().set_caret(caret.min(len));
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    #[cfg(not(feature = "python"))]
+    fn on_py_console_mouse_down(&mut self, _x: f64, _y: f64) {}
+
+    /// Draws the find & replace bar rows between the tab bar and the
+    /// text area, registering click hitboxes for the next mouse event.
+    /// No-op (and no hitboxes) while closed.
+    fn draw_find_bar(
+        &mut self,
+        quads: &mut Quads,
+        line_buffer: &mut Buffer,
+        width: f32,
+        tab_h: f32,
+    ) {
+        self.bar_rects.clear();
+        if !self.find_bar.is_open() {
+            return;
+        }
+        let theme = self.theme;
+        let line_h = self.line_height();
+        let pad = self.padding();
+        let scale = self.scale as f32;
+        let cw = self.char_width.max(1.0);
+        let replace_visible = self.find_bar.replace_visible();
+        let rows = if replace_visible { 2.0 } else { 1.0 };
+        quads.rect(
+            0.0,
+            tab_h,
+            width,
+            line_h * rows,
+            theme.rgba(theme.chrome_background),
+        );
+        let default_attrs = self.default_attrs();
+        let fg = Color::rgb(
+            theme.foreground[0],
+            theme.foreground[1],
+            theme.foreground[2],
+        );
+        let dim = Color::rgb(
+            theme.gutter_foreground[0],
+            theme.gutter_foreground[1],
+            theme.gutter_foreground[2],
+        );
+        let accent = Color::rgb(theme.accent[0], theme.accent[1], theme.accent[2]);
+        let active_bg = rgba(theme.accent, 0.35);
+        let button_bg = theme.rgba(theme.tab_background);
+        let (case_on, word_on, regex_on, focus) = (
+            self.find_bar.case_sensitive(),
+            self.find_bar.whole_word(),
+            self.find_bar.is_regex(),
+            self.find_bar.focus(),
+        );
+        let find_input = self.find_bar.find_input().clone();
+        let replace_input = self.find_bar.replace_input().clone();
+        // Status text resolved before any &mut self draws.
+        let (status, status_color) = if let Some(err) = self.find_bar.error() {
+            (format!("Invalid regex: {err}"), accent)
+        } else if let Some(message) = self.find_bar.message() {
+            (message.to_string(), fg)
+        } else if find_input.text().is_empty() {
+            (String::new(), dim)
+        } else if self.find_bar.matches().is_empty() {
+            ("No results".to_string(), dim)
+        } else {
+            let total = self.find_bar.matches().len();
+            let shown = self
+                .find_bar
+                .current_index()
+                .map_or_else(|| "-".to_string(), |i| (i + 1).to_string());
+            (format!("{shown}/{total}"), dim)
+        };
+
+        let y = tab_h;
+        let mut x = pad * 0.5;
+        let toggle = |on: bool| if on { fg } else { dim };
+        let on_bg = |on: bool| if on { Some(active_bg) } else { None };
+        x = bar_segment(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &default_attrs,
+            &mut self.bar_rects,
+            x,
+            y,
+            "Aa",
+            toggle(case_on),
+            on_bg(case_on),
+            Some(BarClickTarget::ToggleCase),
+            pad,
+            cw,
+            line_h,
+            scale,
+        );
+        x = bar_segment(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &default_attrs,
+            &mut self.bar_rects,
+            x,
+            y,
+            "W",
+            toggle(word_on),
+            on_bg(word_on),
+            Some(BarClickTarget::ToggleWholeWord),
+            pad,
+            cw,
+            line_h,
+            scale,
+        );
+        x = bar_segment(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &default_attrs,
+            &mut self.bar_rects,
+            x,
+            y,
+            ".*",
+            toggle(regex_on),
+            on_bg(regex_on),
+            Some(BarClickTarget::ToggleRegex),
+            pad,
+            cw,
+            line_h,
+            scale,
+        );
+        let field_x = x + pad * 0.2;
+        let field_w = (width * 0.36).clamp(cw * 6.0, (width - field_x).max(cw * 6.0));
+        self.bar_rects
+            .push((BarClickTarget::FindField, field_x, y, field_w, line_h));
+        self.find_window_start = bar_field(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &default_attrs,
+            &theme,
+            field_x,
+            y,
+            field_w,
+            line_h,
+            pad,
+            cw,
+            scale,
+            &find_input,
+            focus == FindFocus::Find,
+            "Find",
+        );
+        let mut bx = field_x + field_w + pad * 0.6;
+        for (label, target) in [
+            ("Prev", BarClickTarget::PreviousButton),
+            ("Next", BarClickTarget::NextButton),
+            ("All", BarClickTarget::SelectAllButton),
+        ] {
+            bx = bar_segment(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &default_attrs,
+                &mut self.bar_rects,
+                bx,
+                y,
+                label,
+                fg,
+                Some(button_bg),
+                Some(target),
+                pad,
+                cw,
+                line_h,
+                scale,
+            );
+        }
+        // Status (match count / message / regex error), then hints.
+        let mut end_x = bx;
+        if !status.is_empty() {
+            let status_w = status.chars().count() as f32 * cw;
+            let (text, color) = if status_w > width - bx - pad && status.starts_with("Invalid") {
+                ("Invalid regex".to_string(), status_color)
+            } else {
+                (status.clone(), status_color)
+            };
+            let text_w = text.chars().count() as f32 * cw;
+            if bx + text_w <= width - pad {
+                draw_segments(
+                    &mut self.font_system,
+                    &mut self.swash,
+                    line_buffer,
+                    &mut self.atlas,
+                    quads,
+                    &[(text, color)],
+                    &default_attrs,
+                    bx,
+                    y,
+                    width - bx,
+                    line_h,
+                    None,
+                );
+                end_x = bx + text_w + pad;
+            }
+        }
+        let hint = if replace_visible {
+            "Enter next  Alt+Enter all  Cmd+Alt+Enter replace all  Esc close"
+        } else {
+            "Enter next  Alt+Enter all  Esc close"
+        };
+        let hint_w = hint.chars().count() as f32 * cw;
+        let hint_x = width - pad - hint_w;
+        if hint_x > end_x && hint_x > field_x + field_w {
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(hint.to_string(), dim)],
+                &default_attrs,
+                hint_x,
+                y,
+                hint_w + pad,
+                line_h,
+                None,
+            );
+        }
+
+        if replace_visible {
+            let y2 = tab_h + line_h;
+            self.bar_rects
+                .push((BarClickTarget::ReplaceField, field_x, y2, field_w, line_h));
+            self.replace_window_start = bar_field(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &default_attrs,
+                &theme,
+                field_x,
+                y2,
+                field_w,
+                line_h,
+                pad,
+                cw,
+                scale,
+                &replace_input,
+                focus == FindFocus::Replace,
+                "Replace",
+            );
+            let bx2 = bar_segment(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &default_attrs,
+                &mut self.bar_rects,
+                field_x + field_w + pad * 0.6,
+                y2,
+                "Replace All",
+                fg,
+                Some(button_bg),
+                Some(BarClickTarget::ReplaceAllButton),
+                pad,
+                cw,
+                line_h,
+                scale,
+            );
+            let hint2 = "Cmd+Alt+Enter";
+            let hint2_w = hint2.chars().count() as f32 * cw;
+            if bx2 + hint2_w <= width - pad {
+                draw_segments(
+                    &mut self.font_system,
+                    &mut self.swash,
+                    line_buffer,
+                    &mut self.atlas,
+                    quads,
+                    &[(hint2.to_string(), dim)],
+                    &default_attrs,
+                    bx2,
+                    y2,
+                    hint2_w + pad,
+                    line_h,
+                    None,
+                );
+            }
+        }
+    }
+
+    /// Draws the goto/palette picker rows (input + up to
+    /// `PICKER_RENDERED` items) below the find bar, registering
+    /// click hitboxes. No-op (and no hitboxes) while closed.
+    fn draw_picker(&mut self, quads: &mut Quads, line_buffer: &mut Buffer, width: f32, y0: f32) {
+        self.picker_rects.clear();
+        if !self.picker.is_open() {
+            return;
+        }
+        let theme = self.theme;
+        let line_h = self.line_height();
+        let pad = self.padding();
+        let scale = self.scale as f32;
+        let cw = self.char_width.max(1.0);
+        let height = self.picker_height();
+        quads.rect(0.0, y0, width, height, theme.rgba(theme.chrome_background));
+        let default_attrs = self.default_attrs();
+        let fg = Color::rgb(
+            theme.foreground[0],
+            theme.foreground[1],
+            theme.foreground[2],
+        );
+        let dim = Color::rgb(
+            theme.gutter_foreground[0],
+            theme.gutter_foreground[1],
+            theme.gutter_foreground[2],
+        );
+        let is_language_picker = matches!(
+            self.picker.items().first(),
+            Some(PickerItem::Language { .. })
+        );
+        let is_theme_picker = matches!(self.picker.items().first(), Some(PickerItem::Theme { .. }));
+        let prompt = match self.picker.kind() {
+            PickerKind::Goto => "Go to:",
+            PickerKind::Palette => "Command:",
+            PickerKind::Intel if is_language_picker => "Language:",
+            PickerKind::Intel if is_theme_picker => "Theme:",
+            PickerKind::Intel => "Jump to:",
+        };
+        let prompt_w = prompt.chars().count() as f32 * cw + pad * 0.5;
+        draw_segments(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &[(prompt.to_string(), dim)],
+            &default_attrs,
+            pad * 0.5,
+            y0,
+            prompt_w + pad,
+            line_h,
+            None,
+        );
+        let input = self.picker.input().clone();
+        let field_x = pad * 0.5 + prompt_w;
+        let field_w = (width * 0.5).clamp(cw * 8.0, (width - field_x).max(cw * 8.0));
+        self.picker_rects
+            .push((PickerHit::Input, field_x, y0, field_w, line_h));
+        self.picker_window_start = bar_field(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &default_attrs,
+            &theme,
+            field_x,
+            y0,
+            field_w,
+            line_h,
+            pad,
+            cw,
+            scale,
+            &input,
+            true,
+            match self.picker.kind() {
+                PickerKind::Goto => "type to search files, @symbols, :line, #word",
+                PickerKind::Palette => "type a command name",
+                PickerKind::Intel if is_language_picker => "choose a language for this tab",
+                PickerKind::Intel => "choose a definition / reference (Cmd+click = side-by-side)",
+            },
+        );
+        let hint = "↑↓ navigate  Enter open  Esc close";
+        let hint_w = hint.chars().count() as f32 * cw;
+        let hint_x = width - pad - hint_w;
+        if hint_x > field_x + field_w {
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(hint.to_string(), dim)],
+                &default_attrs,
+                hint_x,
+                y0,
+                hint_w + pad,
+                line_h,
+                None,
+            );
+        }
+        let items = self.picker.items().to_vec();
+        let selected = self.picker.selected();
+        if items.is_empty() {
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[("No results".to_string(), dim)],
+                &default_attrs,
+                pad * 0.5,
+                y0 + line_h,
+                width - pad,
+                line_h,
+                None,
+            );
+            return;
+        }
+        let start = selected
+            .saturating_sub(PICKER_RENDERED - 1)
+            .min(items.len().saturating_sub(PICKER_RENDERED));
+        let end = (start + PICKER_RENDERED).min(items.len());
+        let max_chars = ((width - pad) / cw).floor().max(1.0) as usize;
+        for (row, idx) in (start..end).enumerate() {
+            let y = y0 + line_h * (1.0 + row as f32);
+            if idx == selected {
+                quads.rect(
+                    0.0,
+                    y + 2.0 * scale,
+                    width,
+                    line_h - 4.0 * scale,
+                    theme.rgba(theme.selection),
+                );
+            }
+            self.picker_rects
+                .push((PickerHit::Row(idx), 0.0, y, width, line_h));
+            let item = &items[idx];
+            let mut text = item.label().to_string();
+            if !item.detail().is_empty() {
+                text = format!("{text}  ·  {}", item.detail());
+            }
+            let truncated: String = text.chars().take(max_chars).collect();
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(truncated, fg)],
+                &default_attrs,
+                pad * 0.5,
+                y,
+                width - pad,
+                line_h,
+                None,
+            );
+        }
+    }
+
+    /// Draws the Find-in-Files panel below the find-bar/picker
+    /// stack: toggles + Find field + status, Replace field +
+    /// Replace All button, include/exclude glob fields, a hints
+    /// row, then grouped results (file header + match rows; the
+    /// list itself is the replace preview). No-op while closed.
+    fn draw_find_files(
+        &mut self,
+        quads: &mut Quads,
+        line_buffer: &mut Buffer,
+        width: f32,
+        y0: f32,
+    ) {
+        self.ff_rects.clear();
+        self.ff_row_rects.clear();
+        if !self.find_files.is_open() {
+            return;
+        }
+        let theme = self.theme;
+        let line_h = self.line_height();
+        let pad = self.padding();
+        let scale = self.scale as f32;
+        let cw = self.char_width.max(1.0);
+        quads.rect(
+            0.0,
+            y0,
+            width,
+            self.find_files_height(),
+            theme.rgba(theme.chrome_background),
+        );
+        let default_attrs = self.default_attrs();
+        let fg = Color::rgb(
+            theme.foreground[0],
+            theme.foreground[1],
+            theme.foreground[2],
+        );
+        let dim = Color::rgb(
+            theme.gutter_foreground[0],
+            theme.gutter_foreground[1],
+            theme.gutter_foreground[2],
+        );
+        let accent = Color::rgb(theme.accent[0], theme.accent[1], theme.accent[2]);
+        let active_bg = rgba(theme.accent, 0.35);
+        let button_bg = theme.rgba(theme.tab_background);
+        let (case_on, word_on, regex_on, focus) = (
+            self.find_files.case_sensitive(),
+            self.find_files.whole_word(),
+            self.find_files.is_regex(),
+            self.find_files.focus(),
+        );
+        let find_input = self.find_files.find_input().clone();
+        let replace_input = self.find_files.replace_input().clone();
+        let include_input = self.find_files.include_input().clone();
+        let exclude_input = self.find_files.exclude_input().clone();
+        let rows = self.find_files.display_rows();
+        let selected = self.find_files.selected();
+        let win_start = self.find_files.window_start(FIND_FILES_RENDERED, &rows);
+        let (status, status_color) = {
+            let results = self.find_files.results();
+            if let Some(err) = &results.error {
+                (format!("Invalid regex: {err}"), accent)
+            } else if let Some(message) = self.find_files.message() {
+                (message.to_string(), fg)
+            } else if self.find_files.is_searching() {
+                ("Searching…".to_string(), dim)
+            } else if find_input.text().is_empty() {
+                (String::new(), dim)
+            } else {
+                (
+                    format!(
+                        "{} match(es) in {} file(s) of {} searched{}",
+                        results.total_matches,
+                        results.matched_files(),
+                        results.files_searched,
+                        if results.truncated {
+                            " (more — caps hit)"
+                        } else {
+                            ""
+                        },
+                    ),
+                    dim,
+                )
+            }
+        };
+        // Row 0: toggles + Find field + status.
+        let y = y0;
+        let mut x = pad * 0.5;
+        for (label, on, target) in [
+            ("Aa", case_on, FindFilesClick::ToggleCase),
+            ("W", word_on, FindFilesClick::ToggleWholeWord),
+            (".*", regex_on, FindFilesClick::ToggleRegex),
+        ] {
+            let w = label.chars().count() as f32 * cw + pad * 0.8;
+            if on {
+                quads.rect(x, y + 2.0 * scale, w, line_h - 4.0 * scale, active_bg);
+            }
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(label.to_string(), if on { fg } else { dim })],
+                &default_attrs,
+                x + pad * 0.4,
+                y,
+                w,
+                line_h,
+                None,
+            );
+            self.ff_rects.push((target, x, y, w, line_h));
+            x += w + pad * 0.3;
+        }
+        let field_x = x + pad * 0.2;
+        let field_w = (width * 0.36).clamp(cw * 6.0, (width - field_x).max(cw * 6.0));
+        self.ff_rects
+            .push((FindFilesClick::FindField, field_x, y, field_w, line_h));
+        self.ff_find_window_start = bar_field(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &default_attrs,
+            &theme,
+            field_x,
+            y,
+            field_w,
+            line_h,
+            pad,
+            cw,
+            scale,
+            &find_input,
+            focus == FindFilesFocus::Find,
+            "Find in files",
+        );
+        let status_x = field_x + field_w + pad * 0.6;
+        if !status.is_empty() && status_x < width - pad {
+            let avail = ((width - pad - status_x) / cw).floor().max(1.0) as usize;
+            let text: String = status.chars().take(avail).collect();
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(text, status_color)],
+                &default_attrs,
+                status_x,
+                y,
+                width - status_x,
+                line_h,
+                None,
+            );
+        }
+        // Row 1: Replace field (aligned with Find) + Replace All.
+        let y1 = y0 + line_h;
+        self.ff_rects
+            .push((FindFilesClick::ReplaceField, field_x, y1, field_w, line_h));
+        self.ff_replace_window_start = bar_field(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &default_attrs,
+            &theme,
+            field_x,
+            y1,
+            field_w,
+            line_h,
+            pad,
+            cw,
+            scale,
+            &replace_input,
+            focus == FindFilesFocus::Replace,
+            "Replace",
+        );
+        let btn_x = field_x + field_w + pad * 0.6;
+        let btn_label = "Replace All";
+        let btn_w = btn_label.chars().count() as f32 * cw + pad * 0.8;
+        if btn_x + btn_w <= width {
+            quads.rect(
+                btn_x,
+                y1 + 2.0 * scale,
+                btn_w,
+                line_h - 4.0 * scale,
+                button_bg,
+            );
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(btn_label.to_string(), fg)],
+                &default_attrs,
+                btn_x + pad * 0.4,
+                y1,
+                btn_w,
+                line_h,
+                None,
+            );
+            self.ff_rects
+                .push((FindFilesClick::ReplaceAllButton, btn_x, y1, btn_w, line_h));
+        }
+        // Row 2: include / exclude glob fields.
+        let y2 = y0 + line_h * 2.0;
+        let label_w = 2.0 * cw + pad * 0.5;
+        draw_segments(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &[("In:".to_string(), dim)],
+            &default_attrs,
+            pad * 0.5,
+            y2,
+            label_w + pad,
+            line_h,
+            None,
+        );
+        let inc_x = pad * 0.5 + label_w;
+        let inc_w = (width * 0.30).clamp(cw * 6.0, (width - inc_x).max(cw * 6.0));
+        self.ff_rects
+            .push((FindFilesClick::IncludeField, inc_x, y2, inc_w, line_h));
+        self.ff_include_window_start = bar_field(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &default_attrs,
+            &theme,
+            inc_x,
+            y2,
+            inc_w,
+            line_h,
+            pad,
+            cw,
+            scale,
+            &include_input,
+            focus == FindFilesFocus::Include,
+            "include globs, e.g. *.rs",
+        );
+        let exc_label_x = inc_x + inc_w + pad * 0.6;
+        draw_segments(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &[("Ex:".to_string(), dim)],
+            &default_attrs,
+            exc_label_x,
+            y2,
+            label_w + pad,
+            line_h,
+            None,
+        );
+        let exc_x = exc_label_x + label_w;
+        let exc_w = (width * 0.30).clamp(cw * 6.0, (width - exc_x).max(cw * 6.0));
+        self.ff_rects
+            .push((FindFilesClick::ExcludeField, exc_x, y2, exc_w, line_h));
+        self.ff_exclude_window_start = bar_field(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &default_attrs,
+            &theme,
+            exc_x,
+            y2,
+            exc_w,
+            line_h,
+            pad,
+            cw,
+            scale,
+            &exclude_input,
+            focus == FindFilesFocus::Exclude,
+            "exclude globs",
+        );
+        // Row 3: hints (the toggle/key legend).
+        let hint = "Enter jump  ↑↓ select  Cmd+Enter replace all  Tab fields  Esc close";
+        draw_segments(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &[(hint.to_string(), dim)],
+            &default_attrs,
+            pad * 0.5,
+            y0 + line_h * 3.0,
+            width - pad,
+            line_h,
+            None,
+        );
+        // Results rows (the replace preview: each row shows its
+        // line's match snippet).
+        let results_y = y0 + line_h * FIND_FILES_FIXED_ROWS;
+        let max_chars = ((width - pad) / cw).floor().max(1.0) as usize;
+        if rows.is_empty() {
+            let (text, color) = if self.find_files.results().error.is_some() {
+                (
+                    format!(
+                        "Invalid regex: {}",
+                        self.find_files
+                            .results()
+                            .error
+                            .as_deref()
+                            .unwrap_or_default()
+                    ),
+                    accent,
+                )
+            } else if self.find_files.is_searching() {
+                ("Searching…".to_string(), dim)
+            } else if find_input.text().is_empty() {
+                ("Type to search the workspace folder".to_string(), dim)
+            } else {
+                ("No results".to_string(), dim)
+            };
+            let truncated: String = text.chars().take(max_chars).collect();
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(truncated, color)],
+                &default_attrs,
+                pad * 0.5,
+                results_y,
+                width - pad,
+                line_h,
+                None,
+            );
+            return;
+        }
+        let end = (win_start + FIND_FILES_RENDERED).min(rows.len());
+        for (row_idx, row) in rows[win_start..end].iter().enumerate() {
+            let y = results_y + line_h * row_idx as f32;
+            let is_selected = matches!(row, DisplayRow::Match { flat } if Some(*flat) == selected);
+            if is_selected {
+                quads.rect(
+                    0.0,
+                    y + 2.0 * scale,
+                    width,
+                    line_h - 4.0 * scale,
+                    theme.rgba(theme.selection),
+                );
+            }
+            self.ff_row_rects.push((row.clone(), 0.0, y, width, line_h));
+            let text = match row {
+                DisplayRow::Header { path, count, .. } => format!(
+                    "{}  ·  {} match{}",
+                    self.display_path(path),
+                    count,
+                    if *count == 1 { "" } else { "es" }
+                ),
+                DisplayRow::Match { flat } => match self.find_files.results().flat_match(*flat) {
+                    Some(m) => format!(
+                        "  {}:{}  {}",
+                        m.line + 1,
+                        m.col_char + 1,
+                        m.snippet.replace('\t', "    ")
+                    ),
+                    None => String::new(),
+                },
+            };
+            let truncated: String = text.chars().take(max_chars).collect();
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(truncated, fg)],
+                &default_attrs,
+                pad * 0.5,
+                y,
+                width - pad,
+                line_h,
+                None,
+            );
+        }
+    }
+
+    /// Draws the autocomplete popup anchored at the caret (from
+    /// the last frame's caret position), clamped into the window:
+    /// kind-label prefix + name per row, dim definition path for
+    /// symbol candidates, selected row highlighted. Registers row
+    /// hitboxes for mouse accept. No-op when closed / overlay open
+    /// / computed for a different tab.
+    fn draw_completion(
+        &mut self,
+        quads: &mut Quads,
+        line_buffer: &mut Buffer,
+        width: f32,
+        height: f32,
+    ) {
+        self.completion_rects.clear();
+        if self.overlay_open() || self.preedit.is_some() || !self.completion.is_open() {
+            return;
+        }
+        let idx = self.active.min(self.tabs.len().saturating_sub(1));
+        if self.completion.tab() != Some(idx) {
+            return;
+        }
+        let Some((caret_x, caret_y)) = self.caret_px else {
+            return;
+        };
+        let theme = self.theme;
+        let line_h = self.line_height();
+        let pad = self.padding();
+        let cw = self.char_width.max(1.0);
+        let candidates = self.completion.candidates().to_vec();
+        let selected = self.completion.selected_index();
+        let rows: Vec<(String, String)> = candidates
+            .iter()
+            .map(|c| {
+                let detail = match &c.definition {
+                    Some(def) if !def.path.as_os_str().is_empty() => {
+                        format!("{}:{}", self.display_path(&def.path), def.line + 1)
+                    }
+                    Some(_) => "current file".to_string(),
+                    None => String::new(),
+                };
+                (format!("{} {}", c.kind_label, c.name), detail)
+            })
+            .collect();
+        let longest = rows
+            .iter()
+            .map(|(main, detail)| main.chars().count() + 2 + detail.chars().count())
+            .max()
+            .unwrap_or(8);
+        let popup_w =
+            ((longest as f32 * cw + pad * 1.6).min((width - pad).max(cw * 4.0))).max(cw * 8.0);
+        let popup_h = rows.len() as f32 * line_h + pad;
+        let mut x = caret_x.max(0.0);
+        if x + popup_w > width {
+            x = (width - popup_w).max(0.0);
+        }
+        let mut y = caret_y + line_h;
+        if y + popup_h > height {
+            y = (caret_y - popup_h).max(0.0);
+        }
+        quads.rect(x, y, popup_w, popup_h, theme.rgba(theme.chrome_background));
+        quads.rect(
+            x,
+            y,
+            popup_w,
+            (2.0 * self.scale as f32).max(1.0),
+            theme.rgba(theme.accent),
+        );
+        let default_attrs = self.default_attrs();
+        let fg = Color::rgb(
+            theme.foreground[0],
+            theme.foreground[1],
+            theme.foreground[2],
+        );
+        let dim = Color::rgb(
+            theme.gutter_foreground[0],
+            theme.gutter_foreground[1],
+            theme.gutter_foreground[2],
+        );
+        let max_chars = (((popup_w - pad * 1.6) / cw).floor().max(1.0)) as usize;
+        for (i, (main, detail)) in rows.iter().enumerate() {
+            let ry = y + pad * 0.5 + i as f32 * line_h;
+            self.completion_rects.push((i, x, ry, popup_w, line_h));
+            if i == selected {
+                quads.rect(x, ry, popup_w, line_h, theme.rgba(theme.selection));
+            }
+            let main_shown: String = main.chars().take(max_chars).collect();
+            let main_len = main_shown.chars().count();
+            let main_w = main_len as f32 * cw;
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(main_shown, fg)],
+                &default_attrs,
+                x + pad * 0.8,
+                ry,
+                popup_w - pad,
+                line_h,
+                None,
+            );
+            if !detail.is_empty() {
+                let room = max_chars.saturating_sub(main_len);
+                let detail_shown: String = format!(" {detail}").chars().take(room).collect();
+                if !detail_shown.trim().is_empty() {
+                    draw_segments(
+                        &mut self.font_system,
+                        &mut self.swash,
+                        line_buffer,
+                        &mut self.atlas,
+                        quads,
+                        &[(detail_shown, dim)],
+                        &default_attrs,
+                        x + pad * 0.8 + main_w,
+                        ry,
+                        popup_w - pad,
+                        line_h,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Draws the hover definition popup (title + up to 3 context
+    /// lines) near the pointer that dwelled, clamped into the
+    /// window. No-op without a visible popup. Minimal by design:
+    /// a flat chrome rect + accent top edge over plain mono text.
+    fn draw_hover(&mut self, quads: &mut Quads, line_buffer: &mut Buffer, width: f32, height: f32) {
+        let Some(popup) = self.hover.popup().cloned() else {
+            return;
+        };
+        let theme = self.theme;
+        let line_h = self.line_height();
+        let pad = self.padding();
+        let scale = self.scale as f32;
+        let cw = self.char_width.max(1.0);
+        let mut lines: Vec<String> = Vec::with_capacity(popup.lines.len() + 1);
+        lines.push(popup.title.clone());
+        lines.extend(popup.lines.iter().cloned());
+        if lines.len() <= 1 && popup.lines.is_empty() {
+            lines.push("(no definition context)".to_string());
+        }
+        let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
+        let popup_w =
+            ((longest as f32 * cw + pad * 1.6).min((width - pad).max(cw * 4.0))).max(cw * 8.0);
+        let popup_h = lines.len() as f32 * line_h + pad;
+        let mut x = (popup.x as f32 + pad).max(0.0);
+        if x + popup_w > width {
+            x = (width - popup_w).max(0.0);
+        }
+        let mut y = popup.y as f32 + line_h * 1.25;
+        if y + popup_h > height {
+            y = (popup.y as f32 - popup_h - line_h * 0.25).max(0.0);
+        }
+        quads.rect(x, y, popup_w, popup_h, theme.rgba(theme.chrome_background));
+        quads.rect(
+            x,
+            y,
+            popup_w,
+            (2.0 * scale).max(1.0),
+            theme.rgba(theme.accent),
+        );
+        let default_attrs = self.default_attrs();
+        let fg = Color::rgb(
+            theme.foreground[0],
+            theme.foreground[1],
+            theme.foreground[2],
+        );
+        let dim = Color::rgb(
+            theme.gutter_foreground[0],
+            theme.gutter_foreground[1],
+            theme.gutter_foreground[2],
+        );
+        let max_chars = (((popup_w - pad * 1.6) / cw).floor().max(1.0)) as usize;
+        for (i, line) in lines.iter().enumerate() {
+            let text: String = line.chars().take(max_chars).collect();
+            // Expand leading tabs for display stability.
+            let text = text.replace('\t', "    ");
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(text, if i == 0 { fg } else { dim })],
+                &default_attrs,
+                x + pad * 0.8,
+                y + pad * 0.5 + i as f32 * line_h,
+                popup_w - pad,
+                line_h,
+                None,
+            );
+        }
+    }
+
+    /// Draws one pane's gutter + visible lines for tab `tab_idx`
+    /// into the region starting at `pane_x` with width `pane_w`.
+    /// `focused` panes (the active tab's pane) additionally get
+    /// preedit splicing, find highlights, bracket matching, and
+    /// the IME caret position. Returns the primary caret's
+    /// (line, col) for the status bar.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pane(
+        &mut self,
+        quads: &mut Quads,
+        line_buffer: &mut Buffer,
+        tab_idx: usize,
+        pane_x: f32,
+        pane_w: f32,
+        text_top: f32,
+        text_height: f32,
+        focused: bool,
+        reserve_right: f32,
+        scroll_y: &mut f32,
+        infos: &mut Vec<LineInfo>,
+        caret_out: &mut Option<(f32, f32)>,
+        caret_rects: &mut Vec<(f32, f32)>,
+    ) -> (usize, usize) {
+        let theme = self.theme;
+        let line_h = self.line_height();
+        let pad = self.padding();
+        let tab = &self.tabs[tab_idx];
+        let editor = &tab.editor;
+        let buffer = editor.buffer();
+        let total_lines = buffer.len_lines();
+        let digits = total_lines.to_string().len() as f32;
+        let gutter_w = digits * self.char_width + pad * 2.0;
+        let origin_x = pane_x + gutter_w + pad;
+        let pane_right = pane_x + pane_w;
+        if focused {
+            self.origin_x = origin_x;
+        }
+        let fg = Color::rgb(
+            theme.foreground[0],
+            theme.foreground[1],
+            theme.foreground[2],
+        );
+        quads.rect(
+            pane_x,
+            text_top,
+            gutter_w,
+            text_height,
+            theme.rgba(theme.gutter_background),
+        );
+        let default_attrs = self.default_attrs();
+
+        // --- Visible window ------------------------------------------
+        let max_scroll = ((total_lines as f32 * line_h) - text_height).max(0.0);
+        *scroll_y = (*scroll_y).clamp(0.0, max_scroll);
+        let first_line = (*scroll_y / line_h).floor() as usize;
+        let visible_count = (text_height / line_h).ceil() as usize + 1;
+        let last_line = (first_line + visible_count).min(total_lines);
+
+        let primary = editor.primary_selection();
+        let (primary_line, primary_col) =
+            primary.map_or((0, 0), |s| buffer.char_to_line_col(s.head));
+
+        // Bracket pair touching the primary caret (char indices).
+        let bracket_pair = {
+            let head = primary.map_or(0, |s| s.head);
+            let touches = [head.checked_sub(1), Some(head)].iter().any(|&i| {
+                i.and_then(|i| {
+                    if i < buffer.len_chars() {
+                        Some(buffer.char_at(i))
+                    } else {
+                        None
+                    }
+                })
+                .is_some_and(|c| matches!(c, '(' | ')' | '[' | ']' | '{' | '}'))
+            });
+            if touches {
+                let chars: Vec<char> = editor.text().chars().collect();
+                matching_bracket(&chars, head)
+            } else {
+                None
+            }
+        };
+
+        let bracket_pair = if focused { bracket_pair } else { None };
+
+        for line_idx in first_line..last_line {
+            let y_top = text_top + line_idx as f32 * line_h - *scroll_y;
+            if y_top + line_h < text_top || y_top > text_top + text_height {
+                continue;
+            }
+            let line_start_char = buffer.line_to_char(line_idx);
+            let line_text = buffer.line_content(line_idx);
+            let line_byte_start = buffer.char_to_byte(line_start_char);
+
+            // Display text + segments (preedit spliced at the caret
+            // on its line; syntax colours yield there while composing).
+            let preedit_here = match (&self.preedit, primary) {
+                (Some(text), Some(sel))
+                    if sel.is_caret() && buffer.char_to_line(sel.head) == line_idx =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            };
+            let preedit_here = preedit_here.filter(|_| focused);
+            let (display_text, segments, preedit_range) = if let Some(pre) = &preedit_here {
+                let col = primary_col;
+                let split = char_to_byte_in(&line_text, col);
+                let (before, after) = line_text.split_at(split);
+                let accent = Color::rgb(theme.accent[0], theme.accent[1], theme.accent[2]);
+                let display = format!("{before}{pre}{after}");
+                let range = (split, split + pre.len());
+                (
+                    display,
+                    vec![
+                        (before.to_string(), fg),
+                        (pre.clone(), accent),
+                        (after.to_string(), fg),
+                    ],
+                    Some(range),
+                )
+            } else {
+                (
+                    line_text.clone(),
+                    line_segments(&line_text, line_byte_start, &tab.spans, &theme),
+                    None,
+                )
+            };
+
+            let mut bounds: Vec<GlyphBound> = Vec::new();
+            shape_segments(
+                &mut self.font_system,
+                line_buffer,
+                &segments,
+                &default_attrs,
+                (pane_right - origin_x - pad - reserve_right).max(line_h),
+                line_h,
+                &mut bounds,
+            );
+
+            // Current-line highlight.
+            if line_idx == primary_line {
+                quads.rect(
+                    pane_x + gutter_w,
+                    y_top,
+                    pane_w - gutter_w,
+                    line_h,
+                    theme.rgba(theme.current_line),
+                );
+            }
+
+            // Selection rects on this line.
+            let content_end_char = line_start_char + line_text.chars().count();
+            for sel in editor.selections().selections() {
+                if sel.is_caret() {
+                    continue;
+                }
+                let a = sel.start().max(line_start_char);
+                let b = sel.end().min(content_end_char);
+                if a >= b {
+                    continue;
+                }
+                // Map document chars to display bytes on this line.
+                let (da, db) = char_range_to_display_bytes(
+                    a - line_start_char,
+                    b - line_start_char,
+                    &line_text,
+                    preedit_range,
+                    primary_col,
+                );
+                let x0 = x_for_byte(&bounds, da);
+                let x1 = x_for_byte(&bounds, db);
+                quads.rect(
+                    origin_x + x0,
+                    y_top,
+                    (x1 - x0).max(0.0),
+                    line_h,
+                    theme.rgba(theme.selection),
+                );
+            }
+
+            // Find-bar match highlights (live while the bar is open).
+            if focused && self.find_bar.is_open() {
+                let current = self.find_bar.current_match();
+                for m in self.find_bar.matches() {
+                    let a = m.start.max(line_start_char);
+                    let b = m.end.min(content_end_char);
+                    if a >= b {
+                        continue;
+                    }
+                    let (da, db) = char_range_to_display_bytes(
+                        a - line_start_char,
+                        b - line_start_char,
+                        &line_text,
+                        preedit_range,
+                        primary_col,
+                    );
+                    let x0 = x_for_byte(&bounds, da);
+                    let x1 = x_for_byte(&bounds, db);
+                    let color = if Some(m.clone()) == current {
+                        theme.rgba(theme.find_current_highlight)
+                    } else {
+                        rgba(theme.find_highlight, 0.65)
+                    };
+                    quads.rect(origin_x + x0, y_top, (x1 - x0).max(0.0), line_h, color);
+                }
+            }
+
+            // Bracket-match highlight rects (one char each).
+            if let Some((ba, bb)) = bracket_pair {
+                for pos in [ba, bb] {
+                    if pos >= line_start_char && pos < content_end_char {
+                        let col = pos - line_start_char;
+                        let (da, db) = char_range_to_display_bytes(
+                            col,
+                            col + 1,
+                            &line_text,
+                            preedit_range,
+                            primary_col,
+                        );
+                        let x0 = x_for_byte(&bounds, da);
+                        let x1 = x_for_byte(&bounds, db);
+                        quads.rect(
+                            origin_x + x0,
+                            y_top,
+                            (x1 - x0).max(self.char_width * 0.5),
+                            line_h,
+                            theme.rgba(theme.bracket_highlight),
+                        );
+                    }
+                }
+            }
+
+            // Record caret positions on this line (drawn after glyphs).
+            for sel in editor.selections().selections() {
+                if buffer.char_to_line(sel.head) == line_idx {
+                    let col = sel.head - line_start_char;
+                    let dbyte = char_range_to_display_bytes(
+                        col,
+                        col,
+                        &line_text,
+                        preedit_range,
+                        primary_col,
+                    )
+                    .0;
+                    let cx = origin_x + x_for_byte(&bounds, dbyte);
+                    caret_rects.push((cx, y_top));
+                    if focused && Some(sel.head) == primary.map(|p| p.head) {
+                        *caret_out = Some((cx, y_top));
+                    }
+                }
+            }
+
+            render_shaped(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                origin_x,
+                y_top,
+            );
+
+            // Spellcheck underlines (dashed red segments under
+            // misspelled words on this line).
+            if self.spell_enabled {
+                let thick = (2.0 * self.scale as f32).max(1.5);
+                let uy = y_top + line_h - thick - (1.0 * self.scale as f32).max(1.0);
+                let seg_w = (self.char_width * 0.55).max(1.0);
+                let step = (self.char_width * 1.0).max(seg_w + 1.0);
+                for m in &tab.spell_misspellings {
+                    let a = m.char_range.start.max(line_start_char);
+                    let b = m.char_range.end.min(content_end_char);
+                    if a >= b {
+                        continue;
+                    }
+                    let (da, db) = char_range_to_display_bytes(
+                        a - line_start_char,
+                        b - line_start_char,
+                        &line_text,
+                        preedit_range,
+                        primary_col,
+                    );
+                    let x0 = origin_x + x_for_byte(&bounds, da);
+                    let x1 = origin_x + x_for_byte(&bounds, db);
+                    let color = theme.rgba(theme.spell_error);
+                    let mut x = x0;
+                    while x < x1 {
+                        let w = seg_w.min(x1 - x);
+                        quads.rect(x, uy, w, thick, color);
+                        x += step;
+                    }
+                }
+            }
+
+            // Preedit underline.
+            if let Some((pa, pb)) = preedit_range {
+                let x0 = x_for_byte(&bounds, pa);
+                let x1 = x_for_byte(&bounds, pb);
+                let uy = y_top + line_h - (2.0 * self.scale as f32).max(1.5);
+                quads.rect(
+                    origin_x + x0,
+                    uy,
+                    (x1 - x0).max(0.0),
+                    (2.0 * self.scale as f32).max(1.5),
+                    theme.rgba(theme.accent),
+                );
+            }
+
+            // Line number (right-aligned in the gutter).
+            let num = (line_idx + 1).to_string();
+            let num_color = if line_idx == primary_line {
+                Color::rgb(
+                    theme.current_line_number[0],
+                    theme.current_line_number[1],
+                    theme.current_line_number[2],
+                )
+            } else {
+                Color::rgb(
+                    theme.gutter_foreground[0],
+                    theme.gutter_foreground[1],
+                    theme.gutter_foreground[2],
+                )
+            };
+            let num_x = pane_x + gutter_w - pad - num.chars().count() as f32 * self.char_width;
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(num, num_color)],
+                &default_attrs,
+                num_x.max(pad * 0.5),
+                y_top,
+                gutter_w,
+                line_h,
+                None,
+            );
+
+            infos.push(LineInfo {
+                line_idx,
+                top: y_top,
+                height: line_h,
+                origin_x,
+                glyphs: bounds,
+                line_start_char,
+                display_text,
+                preedit_range,
+            });
+        }
+
+        (primary_line, primary_col)
+    }
+
+    /// Draws the minimap strip at the focused pane's right edge:
+    /// one bar per (sampled) line scaled by line length, a
+    /// viewport indicator, and the caret-line bar in accent.
+    /// Hidden entirely when the window is too narrow. Stores the
+    /// strip rect + sampling for mouse hit-testing.
+    fn draw_minimap(
+        &mut self,
+        quads: &mut Quads,
+        pane_right_edge: f32,
+        text_top: f32,
+        text_height: f32,
+    ) {
+        if !self.minimap_is_visible() || self.tabs.is_empty() {
+            self.minimap_rect = None;
+            self.minimap_sampling = crate::panels::MinimapSampling::default();
+            return;
+        }
+        let theme = self.theme;
+        let scale = self.scale as f32;
+        let strip_w = self.minimap_width_phys();
+        let x = (pane_right_edge - strip_w).max(0.0);
+        self.minimap_rect = Some((x, text_top, strip_w, text_height));
+        quads.rect(
+            x,
+            text_top,
+            strip_w,
+            text_height,
+            theme.rgba(theme.gutter_background),
+        );
+        let idx = self.active.min(self.tabs.len() - 1);
+        let (lens, primary_line, focused_scroll) = {
+            let editor = &self.tabs[idx].editor;
+            let buffer = editor.buffer();
+            let head = editor.primary_selection().map_or(0, |s| s.head);
+            (
+                line_char_lens(buffer),
+                buffer.char_to_line(head),
+                if self.focus_right_pane() {
+                    self.right_scroll_y
+                } else {
+                    self.scroll_y
+                },
+            )
+        };
+        let min_row_h = (MINIMAP_MIN_ROW_H * scale).max(1.0);
+        let max_row_h = (MINIMAP_MAX_ROW_H * scale).max(min_row_h);
+        let (bars, sampling) = minimap_bars(&lens, strip_w, text_height, min_row_h, max_row_h);
+        self.minimap_sampling = sampling;
+        // Viewport indicator under the bars, mapped onto the height
+        // the bars occupy (thin slice at the top for short files).
+        let (vy, vh) = viewport_indicator(
+            focused_scroll,
+            text_height,
+            sampling.content_h,
+            lens.len(),
+            self.line_height(),
+        );
+        quads.rect(
+            x + 1.0,
+            text_top + vy,
+            strip_w - 2.0,
+            vh,
+            rgba(theme.accent, 0.15),
+        );
+        let bar_h = (sampling.row_h * 0.6).max(1.0);
+        for bar in &bars {
+            let covers_caret = primary_line >= bar.line && primary_line < bar.line + sampling.step;
+            let color = if covers_caret {
+                theme.rgba(theme.accent)
+            } else {
+                theme.rgba(theme.minimap_bar)
+            };
+            quads.rect(x + 4.0, text_top + bar.y, bar.width, bar_h, color);
+        }
+    }
+
+    /// Draws the sidebar file tree in its offset region:
+    /// directories as accent headers indented by depth, files
+    /// clickable (the active file highlighted). Registers row
+    /// hitboxes for the next mouse event.
+    fn draw_sidebar(&mut self, quads: &mut Quads, line_buffer: &mut Buffer) {
+        self.sidebar_rects.clear();
+        let Some((sx, sy, sw, sh)) = self.sidebar_rect else {
+            return;
+        };
+        let theme = self.theme;
+        let line_h = self.line_height();
+        let pad = self.padding();
+        let cw = self.char_width.max(1.0);
+        quads.rect(sx, sy, sw, sh, theme.rgba(theme.sidebar_background));
+        let default_attrs = self.default_attrs();
+        let fg = Color::rgb(
+            theme.foreground[0],
+            theme.foreground[1],
+            theme.foreground[2],
+        );
+        let dim = Color::rgb(
+            theme.gutter_foreground[0],
+            theme.gutter_foreground[1],
+            theme.gutter_foreground[2],
+        );
+        let accent = Color::rgb(theme.accent[0], theme.accent[1], theme.accent[2]);
+        if self.workspace_root.is_none() {
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(NO_FOLDER_TEXT.to_string(), dim)],
+                &default_attrs,
+                sx + pad * 0.5,
+                sy,
+                sw - pad,
+                line_h,
+                None,
+            );
+            return;
+        }
+        if self.sidebar_entries.is_empty() {
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[("No files".to_string(), dim)],
+                &default_attrs,
+                sx + pad * 0.5,
+                sy,
+                sw - pad,
+                line_h,
+                None,
+            );
+            return;
+        }
+        let active_path = self.tabs.get(self.active).and_then(|t| t.path.clone());
+        let scroll = self.sidebar.scroll_y();
+        let first = self.sidebar.first_visible_row(line_h);
+        let entries = self.sidebar_entries.clone();
+        for (idx, entry) in entries.iter().enumerate().skip(first) {
+            let y = sy + idx as f32 * line_h - scroll;
+            if y >= sy + sh {
+                break;
+            }
+            if y + line_h <= sy {
+                continue;
+            }
+            let indent = pad * 0.5 + entry.depth as f32 * cw * 2.0;
+            let is_active = active_path.as_deref() == Some(entry.path.as_path());
+            if is_active {
+                quads.rect(
+                    sx,
+                    y + 2.0 * self.scale as f32,
+                    sw,
+                    line_h - 4.0 * self.scale as f32,
+                    theme.rgba(theme.selection),
+                );
+            }
+            self.sidebar_rects.push((idx, sx, y, sw, line_h));
+            let label = if entry.is_dir {
+                format!("{}/", entry.name)
+            } else {
+                entry.name.clone()
+            };
+            // Git marker (files only): right-aligned status letter.
+            let git_status = if entry.is_dir {
+                None
+            } else {
+                self.git_status_for(&entry.path)
+            };
+            let reserve = if git_status.is_some() { cw * 2.0 } else { 0.0 };
+            let max_chars = ((sw - indent - pad * 0.5 - reserve) / cw).floor().max(1.0) as usize;
+            let truncated: String = label.chars().take(max_chars).collect();
+            let color = if entry.is_dir { accent } else { fg };
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(truncated, color)],
+                &default_attrs,
+                sx + indent,
+                y,
+                sw - indent,
+                line_h,
+                None,
+            );
+            if let Some(st) = git_status {
+                let rgb = st.rgb();
+                draw_segments(
+                    &mut self.font_system,
+                    &mut self.swash,
+                    line_buffer,
+                    &mut self.atlas,
+                    quads,
+                    &[(st.letter().to_string(), Color::rgb(rgb[0], rgb[1], rgb[2]))],
+                    &default_attrs,
+                    sx + sw - cw * 1.5 - pad * 0.5,
+                    y,
+                    cw * 2.0,
+                    line_h,
+                    None,
+                );
+            }
+        }
+    }
+
+    /// Builds one frame: shapes only visible lines (viewport
+    /// culling), queues chrome/selection/caret/bracket rects under
+    /// the glyphs, and records line layouts for hit-testing.
+    fn build_frame(&mut self) -> Quads {
+        // Persistent atlas: only a previous frame that filled the
+        // atlas resets it (at this frame boundary, before any quad
+        // references entries). Ordinary frames reuse all glyphs.
+        if self.atlas.take_needs_reset() {
+            self.atlas.reset();
+        }
+        let mut quads = Quads::new();
+        let theme = self.theme;
+        let (width_u, height_u) = self.size_phys;
+        let (width, height) = (width_u as f32, height_u as f32);
+        if width <= 0.0 || height <= 0.0 {
+            return quads;
+        }
+        let line_h = self.line_height();
+        let pad = self.padding();
+        let tab_h_full = TAB_BAR_H * self.scale as f32;
+        let status_h_full = line_h;
+        // Zen: tab bar and status bar take no vertical space.
+        // Find/picker/find-files overlays opened in Zen still
+        // take their rows so they remain usable.
+        let tab_h = if self.zen { 0.0 } else { tab_h_full };
+        let status_h = if self.zen { 0.0 } else { status_h_full };
+        let find_h = self.find_bar_height();
+        let console_h = self.python_console_height();
+        let text_top = tab_h + find_h + self.picker_height() + self.find_files_height();
+        let text_height = (height - tab_h - status_h - console_h).max(line_h);
+        self.text_top = text_top;
+        self.text_height = text_height;
+
+        if self.tabs.is_empty() {
+            return quads;
+        }
+        // Layout: the sidebar (when open) offsets the text area;
+        // a split divides the remaining area in half. With both
+        // closed this is exactly the Phase 1 layout.
+        let sidebar_w = self.sidebar_width_phys();
+        let sidebar_count = self.sidebar_entries.len();
+        self.sidebar
+            .clamp_scroll(text_height, line_h, sidebar_count.max(1));
+        self.sidebar_rect = if sidebar_w > 0.0 {
+            Some((0.0, text_top, sidebar_w, text_height))
+        } else {
+            None
+        };
+        let (area_x0, area_w) = if self.zen {
+            // Centred column (see zen.rs); the offset is baked
+            // into pane origins/LineInfos, so mouse mapping in
+            // char_in_infos needs no zen-specific adjustment.
+            crate::zen::zen_column(width, self.scale as f32)
+        } else {
+            (sidebar_w, (width - sidebar_w).max(line_h))
+        };
+        let minimap_show = self.minimap_is_visible();
+        let reserve_right = if minimap_show {
+            self.minimap_width_phys()
+        } else {
+            0.0
+        };
+
+        // --- Chrome backgrounds -------------------------------------
+        quads.rect(0.0, 0.0, width, height, theme.rgba(theme.background));
+        if !self.zen {
+            quads.rect(0.0, 0.0, width, tab_h, theme.rgba(theme.chrome_background));
+            quads.rect(
+                0.0,
+                height - status_h,
+                width,
+                status_h,
+                theme.rgba(theme.chrome_background),
+            );
+        }
+
+        let metrics = self.metrics();
+        let mut line_buffer = Buffer::new_empty(metrics);
+        line_buffer.set_wrap(&mut self.font_system, Wrap::None);
+        let default_attrs = self.default_attrs();
+        let fg = Color::rgb(
+            theme.foreground[0],
+            theme.foreground[1],
+            theme.foreground[2],
+        );
+
+        // --- Tabs ----------------------------------------------------
+        self.tab_rects.clear();
+        if !self.zen {
+            let mut x = pad * 0.5;
+            let tab_y = (tab_h - line_h) / 2.0;
+            for (i, t) in self.tabs.iter().enumerate() {
+                let dirty = if t.editor.is_dirty() { "● " } else { "" };
+                let close = if self.tabs.len() > 1 { " ×" } else { "" };
+                let label = format!("{}{}{}", dirty, t.title(), close);
+                let label_w = label.chars().count() as f32 * self.char_width;
+                let tab_w = label_w + pad * 1.6;
+                let bg = if i == self.active {
+                    theme.active_tab_background
+                } else {
+                    theme.tab_background
+                };
+                quads.rect(
+                    x,
+                    2.0 * self.scale as f32,
+                    tab_w,
+                    tab_h - 4.0 * self.scale as f32,
+                    theme.rgba(bg),
+                );
+                self.tab_rects.push((x, tab_w));
+                let color = if i == self.active {
+                    fg
+                } else {
+                    Color::rgb(
+                        theme.gutter_foreground[0],
+                        theme.gutter_foreground[1],
+                        theme.gutter_foreground[2],
+                    )
+                };
+                draw_segments(
+                    &mut self.font_system,
+                    &mut self.swash,
+                    &mut line_buffer,
+                    &mut self.atlas,
+                    &mut quads,
+                    &[(label, color)],
+                    &default_attrs,
+                    x + pad * 0.8,
+                    tab_y,
+                    tab_w,
+                    line_h,
+                    None,
+                );
+                x += tab_w + pad * 0.4;
+                if x > width {
+                    break;
+                }
+            }
+        }
+
+        // --- Panes -----------------------------------------------------
+        let mut left_scroll = self.scroll_y;
+        let mut right_scroll = self.right_scroll_y;
+        let mut left_infos: Vec<LineInfo> = Vec::new();
+        let mut right_infos: Vec<LineInfo> = Vec::new();
+        let mut caret_rects: Vec<(f32, f32)> = Vec::new();
+        let mut caret_out: Option<(f32, f32)> = None;
+        // Zen shows only the focused pane, centred at full
+        // column width, even when a split is on (documented).
+        let split = if self.zen { None } else { self.split };
+        let divider = area_x0 + area_w * 0.5;
+        let (focus_line, focus_col) = if let Some(s) = split {
+            let left_w = divider - area_x0;
+            let right_w = (width - divider).max(line_h);
+            let fl = self.draw_pane(
+                &mut quads,
+                &mut line_buffer,
+                s.left,
+                area_x0,
+                left_w,
+                text_top,
+                text_height,
+                !s.focus_right,
+                if s.focus_right { 0.0 } else { reserve_right },
+                &mut left_scroll,
+                &mut left_infos,
+                &mut caret_out,
+                &mut caret_rects,
+            );
+            let fr = self.draw_pane(
+                &mut quads,
+                &mut line_buffer,
+                s.right,
+                divider,
+                right_w,
+                text_top,
+                text_height,
+                s.focus_right,
+                if s.focus_right { reserve_right } else { 0.0 },
+                &mut right_scroll,
+                &mut right_infos,
+                &mut caret_out,
+                &mut caret_rects,
+            );
+            let scale = self.scale as f32;
+            quads.rect(
+                divider - scale,
+                text_top,
+                (2.0 * scale).max(1.0),
+                text_height,
+                theme.rgba(theme.chrome_background),
+            );
+            self.left_pane_rect = Some((area_x0, text_top, left_w, text_height));
+            self.right_pane_rect = Some((divider, text_top, right_w, text_height));
+            if s.focus_right { fr } else { fl }
+        } else {
+            // Zen with a split focused on the right pane draws
+            // through right_scroll_y (the active pane's scroll);
+            // single-pane mode always uses left_scroll.
+            let pane_scroll = if self.zen && self.focus_right_pane() {
+                &mut right_scroll
+            } else {
+                &mut left_scroll
+            };
+            let f = self.draw_pane(
+                &mut quads,
+                &mut line_buffer,
+                self.active,
+                area_x0,
+                area_w,
+                text_top,
+                text_height,
+                true,
+                reserve_right,
+                pane_scroll,
+                &mut left_infos,
+                &mut caret_out,
+                &mut caret_rects,
+            );
+            self.left_pane_rect = Some((area_x0, text_top, area_w, text_height));
+            self.right_pane_rect = None;
+            f
+        };
+        self.scroll_y = left_scroll;
+        self.right_scroll_y = right_scroll;
+        self.line_infos = left_infos;
+        self.right_line_infos = right_infos;
+        self.caret_px = caret_out;
+
+        // Carets over the text.
+        let caret_w = (1.5 * self.scale as f32).max(2.0);
+        for (cx, cy) in caret_rects {
+            quads.rect(cx, cy, caret_w, line_h, theme.rgba(theme.cursor));
+        }
+
+        // Minimap (focused pane's right edge) + sidebar, drawn
+        // over their regions; both are disjoint from the bars.
+        let minimap_edge = if split.is_some_and(|s| !s.focus_right) {
+            divider
+        } else {
+            width
+        };
+        self.draw_minimap(&mut quads, minimap_edge, text_top, text_height);
+        self.draw_sidebar(&mut quads, &mut line_buffer);
+
+        // --- Status bar ----------------------------------------------
+        let (status_language, status_dirty) = {
+            let t = &self.tabs[self.active];
+            (t.language, t.editor.is_dirty())
+        };
+        let spell_status = if self.spell_enabled {
+            if self.spell_dict.is_none() {
+                "    spell: no dictionary".to_string()
+            } else {
+                format!(
+                    "    spell:{}",
+                    self.tabs[self.active].spell_misspellings.len()
+                )
+            }
+        } else {
+            String::new()
+        };
+        let status_prefix = format!("Ln {}, Col {}    ", focus_line + 1, focus_col + 1);
+        let status = format!(
+            "{}{}    {}{}{}{}",
+            status_prefix,
+            language_name(status_language),
+            if status_dirty {
+                "Unsaved changes"
+            } else {
+                "UTF-8"
+            },
+            match &self.git_info.branch {
+                Some(branch) => format!("    git:{branch}"),
+                None => String::new(),
+            },
+            spell_status,
+            match &self.notice {
+                Some(n) => format!("    {n}"),
+                None => String::new(),
+            }
+        );
+        if !self.zen {
+            // Record the language-name hitbox for the status-bar
+            // language picker (mouse-down inside it opens it).
+            self.status_language_rect = Some(status_language_rect(
+                pad,
+                self.char_width,
+                &status_prefix,
+                language_name(status_language),
+                height - status_h,
+                status_h,
+            ));
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                &mut line_buffer,
+                &mut self.atlas,
+                &mut quads,
+                &[(status, fg)],
+                &default_attrs,
+                pad,
+                height - status_h + (status_h - line_h) / 2.0,
+                width - pad * 2.0,
+                line_h,
+                None,
+            );
+        } else {
+            self.status_language_rect = None;
+        }
+
+        // --- Find & replace bar (rows above the text area) ----------
+        // Drawn last: its rects are disjoint from the text area, and
+        // `tab` (borrowed above) is no longer live here.
+        self.draw_find_bar(&mut quads, &mut line_buffer, width, tab_h);
+        self.draw_picker(&mut quads, &mut line_buffer, width, tab_h + find_h);
+        self.draw_find_files(
+            &mut quads,
+            &mut line_buffer,
+            width,
+            tab_h + find_h + self.picker_height(),
+        );
+        self.draw_hover(&mut quads, &mut line_buffer, width, height);
+        self.draw_completion(&mut quads, &mut line_buffer, width, height);
+        // Bottom Python console panel (above the status bar;
+        // disjoint from the text area by the height reserve).
+        self.draw_python_console(&mut quads, &mut line_buffer, width, height, status_h);
+
+        quads
+    }
+}
+
+/// One labelled segment of the find bar (a toggle hint or a button):
+/// optional background, text, and a registered hitbox. Returns the
+/// x just past the segment.
+#[allow(clippy::too_many_arguments)]
+fn bar_segment(
+    font_system: &mut FontSystem,
+    cache: &mut SwashCache,
+    line_buffer: &mut Buffer,
+    atlas: &mut Atlas,
+    quads: &mut Quads,
+    default_attrs: &Attrs,
+    rects: &mut Vec<(BarClickTarget, f32, f32, f32, f32)>,
+    x: f32,
+    y: f32,
+    label: &str,
+    color: Color,
+    bg: Option<[f32; 4]>,
+    target: Option<BarClickTarget>,
+    pad: f32,
+    cw: f32,
+    line_h: f32,
+    scale: f32,
+) -> f32 {
+    let w = label.chars().count() as f32 * cw + pad * 0.8;
+    if let Some(bg) = bg {
+        quads.rect(x, y + 2.0 * scale, w, line_h - 4.0 * scale, bg);
+    }
+    draw_segments(
+        font_system,
+        cache,
+        line_buffer,
+        atlas,
+        quads,
+        &[(label.to_string(), color)],
+        default_attrs,
+        x + pad * 0.4,
+        y,
+        w,
+        line_h,
+        None,
+    );
+    if let Some(target) = target {
+        rects.push((target, x, y, w, line_h));
+    }
+    x + w + pad * 0.3
+}
+
+/// One text field of the find bar: background, selection, visible
+/// text window, and (when focused) the caret. Returns the char index
+/// where the visible window starts.
+#[allow(clippy::too_many_arguments)]
+fn bar_field(
+    font_system: &mut FontSystem,
+    cache: &mut SwashCache,
+    line_buffer: &mut Buffer,
+    atlas: &mut Atlas,
+    quads: &mut Quads,
+    default_attrs: &Attrs,
+    theme: &Theme,
+    x: f32,
+    y: f32,
+    field_w: f32,
+    line_h: f32,
+    pad: f32,
+    cw: f32,
+    scale: f32,
+    input: &crate::overlay::LineInput,
+    focused: bool,
+    placeholder: &str,
+) -> usize {
+    let bg = if focused {
+        theme.active_tab_background
+    } else {
+        theme.tab_background
+    };
+    quads.rect(
+        x,
+        y + 2.0 * scale,
+        field_w,
+        line_h - 4.0 * scale,
+        theme.rgba(bg),
+    );
+    let text_x = x + pad * 0.4;
+    let max_chars = ((field_w - pad * 0.8) / cw).floor().max(1.0) as usize;
+    let window = crate::overlay::field_window(input.text(), input.caret(), max_chars);
+    let fg = Color::rgb(
+        theme.foreground[0],
+        theme.foreground[1],
+        theme.foreground[2],
+    );
+    let sel = input.selection_range();
+    if !sel.is_empty() {
+        let a = sel.start.max(window.start);
+        let b = sel.end.min(window.end);
+        if a < b {
+            quads.rect(
+                text_x + (a - window.start) as f32 * cw,
+                y + 2.0 * scale,
+                (b - a) as f32 * cw,
+                line_h - 4.0 * scale,
+                theme.rgba(theme.selection),
+            );
+        }
+    }
+    if input.text().is_empty() {
+        let dim = Color::rgb(
+            theme.gutter_foreground[0],
+            theme.gutter_foreground[1],
+            theme.gutter_foreground[2],
+        );
+        draw_segments(
+            font_system,
+            cache,
+            line_buffer,
+            atlas,
+            quads,
+            &[(placeholder.to_string(), dim)],
+            default_attrs,
+            text_x,
+            y,
+            field_w,
+            line_h,
+            None,
+        );
+    } else {
+        let visible: String = input
+            .text()
+            .chars()
+            .skip(window.start)
+            .take(window.end - window.start)
+            .collect();
+        draw_segments(
+            font_system,
+            cache,
+            line_buffer,
+            atlas,
+            quads,
+            &[(visible, fg)],
+            default_attrs,
+            text_x,
+            y,
+            field_w,
+            line_h,
+            None,
+        );
+    }
+    if focused {
+        let cx = text_x + (input.caret() - window.start) as f32 * cw;
+        let caret_w = (1.5 * scale).max(2.0);
+        quads.rect(
+            cx,
+            y + line_h * 0.15,
+            caret_w,
+            line_h * 0.7,
+            theme.rgba(theme.cursor),
+        );
+    }
+    window.start
+}
+
+/// Converts a char range within a line to display byte offsets,
+/// shifting by the preedit insertion when present (the preedit sits
+/// at `caret_col` and affects positions at/after it).
+fn char_range_to_display_bytes(
+    start_char: usize,
+    end_char: usize,
+    line_text: &str,
+    preedit_range: Option<(usize, usize)>,
+    caret_col: usize,
+) -> (usize, usize) {
+    let to_display = |char_idx: usize| -> usize {
+        let mut byte = char_to_byte_in(line_text, char_idx);
+        if let Some((pstart, pend)) = preedit_range {
+            let preedit_chars = pend - pstart; // byte len == char len for mapping below
+            let _ = preedit_chars;
+            if char_idx > caret_col {
+                // Display bytes after the insertion point shift by
+                // the preedit byte length; the caller only uses this
+                // for committed-text positions, so add the byte len.
+                byte += pend - pstart;
+            } else if char_idx == caret_col {
+                byte = pstart;
+            }
+        }
+        byte
+    };
+    (to_display(start_char), to_display(end_char))
+}
+
+impl App {
+    /// Maps a physical point to a document char index using the last
+    /// frame's glyph hitboxes. Clicks below/above the laid-out lines
+    /// clamp to the nearest line.
+    /// Maps a point to `(tab_idx, char_idx)` using whichever pane
+    /// contains it (the single pane when no split). Clicks
+    /// above/below the laid-out lines clamp to the nearest line.
+    fn char_at_point_pane(&self, x: f64, y: f64) -> Option<(usize, usize)> {
+        let (infos, tab_idx) = self.pane_infos_at(x, y)?;
+        let ch = self.char_in_infos(infos, tab_idx, x, y)?;
+        Some((tab_idx, ch))
+    }
+
+    /// Maps a point to a char in a specific tab's pane (drag
+    /// continuation stays in the pane the drag started in).
+    fn char_at_point_for_tab(&self, tab_idx: usize, x: f64, y: f64) -> Option<usize> {
+        let (infos, _) = self.pane_infos_for_tab(tab_idx)?;
+        self.char_in_infos(infos, tab_idx, x, y)
+    }
+
+    /// The `LineInfo` set + tab index for the pane containing
+    /// point `(x, y)`; falls back to the focused pane.
+    fn pane_infos_at(&self, x: f64, y: f64) -> Option<(&[LineInfo], usize)> {
+        if self.zen {
+            // Only the focused pane is drawn (centred); points in
+            // the centring margins clamp to it via line_infos.
+            return Some((
+                &self.line_infos,
+                self.active.min(self.tabs.len().saturating_sub(1)),
+            ));
+        }
+        if let Some(split) = self.split {
+            let xf = x as f32;
+            let in_right = self.right_pane_rect.is_some_and(|(rx, ry, rw, rh)| {
+                xf >= rx && xf < rx + rw && (y as f32) >= ry && (y as f32) < ry + rh
+            });
+            if in_right {
+                return Some((&self.right_line_infos, split.right));
+            }
+            let in_left = self.left_pane_rect.is_some_and(|(rx, ry, rw, rh)| {
+                xf >= rx && xf < rx + rw && (y as f32) >= ry && (y as f32) < ry + rh
+            });
+            if in_left {
+                return Some((&self.line_infos, split.left));
+            }
+            // Outside both rects (e.g. status bar): use the divider.
+            let divider = self
+                .right_pane_rect
+                .map(|(rx, _, _, _)| rx)
+                .unwrap_or(f32::MAX);
+            if xf >= divider {
+                return Some((&self.right_line_infos, split.right));
+            }
+            return Some((&self.line_infos, split.left));
+        }
+        Some((
+            &self.line_infos,
+            self.active.min(self.tabs.len().saturating_sub(1)),
+        ))
+    }
+
+    fn pane_infos_for_tab(&self, tab_idx: usize) -> Option<(&[LineInfo], usize)> {
+        if self.zen {
+            if tab_idx == self.active {
+                return Some((&self.line_infos, tab_idx));
+            }
+            return None;
+        }
+        if let Some(split) = self.split {
+            if tab_idx == split.right {
+                return Some((&self.right_line_infos, split.right));
+            }
+            if tab_idx == split.left {
+                return Some((&self.line_infos, split.left));
+            }
+        }
+        if tab_idx == self.active {
+            return Some((&self.line_infos, tab_idx));
+        }
+        None
+    }
+
+    /// Core hit-test over one pane's laid-out lines against
+    /// `tab_idx`'s buffer.
+    fn char_in_infos(&self, infos: &[LineInfo], tab_idx: usize, x: f64, y: f64) -> Option<usize> {
+        let (x, y) = (x as f32, y as f32);
+        let info = infos
+            .iter()
+            .find(|i| y >= i.top && y < i.top + i.height)
+            .or_else(|| {
+                if y < infos.first().map_or(0.0, |i| i.top) {
+                    infos.first()
+                } else {
+                    infos.last()
+                }
+            })?;
+        let rel = x - info.origin_x;
+        let display_byte = byte_at_x(&info.glyphs, rel, info.display_text.len());
+        let mut col = byte_to_char_in(&info.display_text, display_byte);
+        if let Some((pa, pb)) = info.preedit_range {
+            if display_byte > pa {
+                let pre_chars = byte_to_char_in(&info.display_text[..pb], pb)
+                    - byte_to_char_in(&info.display_text[..pa], pa);
+                let inside = display_byte.min(pb);
+                let inside_chars = byte_to_char_in(&info.display_text[..inside], inside)
+                    - byte_to_char_in(&info.display_text[..pa], pa);
+                col = col.saturating_sub(inside_chars.min(pre_chars));
+            }
+        }
+        let content_len = self.tabs[tab_idx]
+            .editor
+            .buffer()
+            .line_content_range(info.line_idx)
+            .len();
+        Some(info.line_start_char + col.min(content_len))
+    }
+
+    /// Clicks/drags in the tab bar or text area. Handles tab switch,
+    /// tab close (the × zone), single/double/triple-click selection,
+    /// shift-extend, and Alt-click add-caret.
+    /// Clicks in the find-bar rows: toggles and buttons act at once,
+    /// field clicks focus the field and place its caret by x. The
+    /// click is always consumed (the editor never sees it).
+    fn on_bar_mouse_down(&mut self, x: f64, y: f64) {
+        self.preedit = None;
+        self.drag_anchor = None;
+        let (xf, yf) = (x as f32, y as f32);
+        let hit = self
+            .bar_rects
+            .iter()
+            .find(|(_, rx, ry, rw, rh)| xf >= *rx && xf < rx + rw && yf >= *ry && yf < ry + rh)
+            .map(|(target, rx, _, _, _)| (*target, *rx));
+        let Some((target, rect_x)) = hit else {
+            self.needs_redraw = true;
+            return;
+        };
+        let action = self.find_bar.handle_click(target);
+        if matches!(
+            target,
+            BarClickTarget::FindField | BarClickTarget::ReplaceField
+        ) {
+            let window_start = match self.find_bar.focus() {
+                FindFocus::Find => self.find_window_start,
+                FindFocus::Replace => self.replace_window_start,
+            };
+            let text_x = rect_x + self.padding() * 0.4;
+            let offset = ((xf - text_x) / self.char_width.max(1.0)).round();
+            let caret = if offset <= 0.0 {
+                window_start
+            } else {
+                window_start + offset as usize
+            };
+            let len = self.find_bar.focused_input().text().chars().count();
+            self.find_bar.set_focused_caret(caret.min(len));
+        }
+        self.execute_bar_action(action);
+    }
+
+    /// Clicks in the Find-in-Files panel: fields focus + place
+    /// the caret by x, toggles/button act, result rows select and
+    /// jump to the match (headers jump to the file's first match).
+    /// Always consumed.
+    fn on_ff_mouse_down(&mut self, x: f64, y: f64) {
+        self.preedit = None;
+        self.drag_anchor = None;
+        let (xf, yf) = (x as f32, y as f32);
+        let hit = self
+            .ff_rects
+            .iter()
+            .find(|(_, rx, ry, rw, rh)| xf >= *rx && xf < rx + rw && yf >= *ry && yf < ry + rh)
+            .map(|(target, rx, _, _, _)| (*target, *rx));
+        if let Some((target, rect_x)) = hit {
+            let action = self.find_files.handle_click(target);
+            if matches!(
+                target,
+                FindFilesClick::FindField
+                    | FindFilesClick::ReplaceField
+                    | FindFilesClick::IncludeField
+                    | FindFilesClick::ExcludeField
+            ) {
+                let window_start = match self.find_files.focus() {
+                    FindFilesFocus::Find => self.ff_find_window_start,
+                    FindFilesFocus::Replace => self.ff_replace_window_start,
+                    FindFilesFocus::Include => self.ff_include_window_start,
+                    FindFilesFocus::Exclude => self.ff_exclude_window_start,
+                };
+                let text_x = rect_x + self.padding() * 0.4;
+                let offset = ((xf - text_x) / self.char_width.max(1.0)).round();
+                let caret = if offset <= 0.0 {
+                    window_start
+                } else {
+                    window_start + offset as usize
+                };
+                let len = self.find_files.focused_input().text().chars().count();
+                self.find_files.set_focused_caret(caret.min(len));
+            }
+            self.execute_ff_action(action);
+            return;
+        }
+        let row_hit = self
+            .ff_row_rects
+            .iter()
+            .find(|(_, rx, ry, rw, rh)| xf >= *rx && xf < rx + rw && yf >= *ry && yf < ry + rh)
+            .map(|(row, _, _, _, _)| row.clone());
+        if let Some(row) = row_hit {
+            let flat = match row {
+                DisplayRow::Header { first_flat, .. } => first_flat,
+                DisplayRow::Match { flat } => flat,
+            };
+            if self.find_files.select_flat(flat) {
+                if let Some(m) = self.find_files.results().flat_match(flat).cloned() {
+                    self.jump_to_file_match(&m);
+                }
+            }
+            return;
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Clicks in the picker rows: a row click chooses it, an input
+    /// click places the caret by x. Always consumed.
+    fn on_picker_mouse_down(&mut self, x: f64, y: f64) {
+        self.preedit = None;
+        self.drag_anchor = None;
+        let (xf, yf) = (x as f32, y as f32);
+        let hit = self
+            .picker_rects
+            .iter()
+            .find(|(_, rx, ry, rw, rh)| xf >= *rx && xf < rx + rw && yf >= *ry && yf < ry + rh)
+            .map(|(hit, rx, _, _, _)| (*hit, *rx));
+        match hit {
+            Some((PickerHit::Row(idx), _)) => {
+                self.picker.select(idx);
+                // Cmd+click a definition/reference row: open it
+                // side-by-side (other pane, split enabled).
+                if self.modifiers.super_key() && self.picker.kind() == PickerKind::Intel {
+                    self.accept_picker_side(idx, true);
+                } else {
+                    self.execute_picker_action(PickerAction::Accept(idx));
+                }
+            }
+            Some((PickerHit::Input, rect_x)) => {
+                let text_x = rect_x + self.padding() * 0.4;
+                let offset = ((xf - text_x) / self.char_width.max(1.0)).round();
+                let caret = if offset <= 0.0 {
+                    self.picker_window_start
+                } else {
+                    self.picker_window_start + offset as usize
+                };
+                let len = self.picker.input().text().chars().count();
+                self.picker.input_mut().set_caret(caret.min(len));
+                self.needs_redraw = true;
+            }
+            None => {
+                self.needs_redraw = true;
+            }
+        }
+    }
+
+    fn on_mouse_down(&mut self, x: f64, y: f64) {
+        // Any click ends a snippet field session.
+        self.snippet_session = None;
+        self.hover.hide();
+        // Autocomplete row click accepts that candidate; any other
+        // press closes the popup (no Esc-style suppression).
+        if self.completion.is_open() {
+            let hit = self.completion_rects.iter().find(|(_, rx, ry, rw, rh)| {
+                (x as f32) >= *rx
+                    && (x as f32) < rx + rw
+                    && (y as f32) >= *ry
+                    && (y as f32) < ry + rh
+            });
+            if let Some((idx, _, _, _, _)) = hit {
+                let idx = *idx;
+                self.accept_completion(idx);
+                return;
+            }
+            self.completion.close();
+        }
+        self.chord_tracker.clear();
+        self.drag_tab = None;
+        self.column_drag = None;
+        self.minimap_drag = false;
+        let tab_h = TAB_BAR_H * self.scale as f32;
+        if !self.zen && (y as f32) < tab_h {
+            let cmd_click = self.modifiers.super_key();
+            for i in 0..self.tab_rects.len() {
+                let (tx, tw) = self.tab_rects[i];
+                if (x as f32) >= tx && (x as f32) < tx + tw {
+                    let close_zone = tx + tw - self.char_width * 1.6;
+                    if self.tabs.len() > 1 && (x as f32) >= close_zone {
+                        self.close_tab(i);
+                    } else if cmd_click {
+                        // Cmd+click tab: open it in the other pane
+                        // (Tab Multi-Select lite); focus stays put.
+                        self.open_tab_in_other_pane(i);
+                    } else {
+                        self.switch_tab(i);
+                    }
+                    return;
+                }
+            }
+            return;
+        }
+        // Status-bar language name: opens the language picker.
+        if let Some((lx, ly, lw, lh)) = self.status_language_rect {
+            let (xf, yf) = (x as f32, y as f32);
+            if xf >= lx && xf < lx + lw && yf >= ly && yf < ly + lh {
+                self.open_language_picker();
+                return;
+            }
+        }
+        // Sidebar rows (file click opens in the focused pane;
+        // directory headers are inert).
+        if let Some((sx, sy, sw, sh)) = self.sidebar_rect {
+            let (xf, yf) = (x as f32, y as f32);
+            if xf >= sx && xf < sx + sw && yf >= sy && yf < sy + sh {
+                let hit = self
+                    .sidebar_rects
+                    .iter()
+                    .find(|(_, rx, ry, rw, rh)| {
+                        xf >= *rx && xf < rx + rw && yf >= *ry && yf < ry + rh
+                    })
+                    .map(|(idx, _, _, _, _)| *idx);
+                if let Some(idx) = hit {
+                    let entry = self.sidebar_entries.get(idx).cloned();
+                    if let Some(entry) = entry.filter(|e| !e.is_dir) {
+                        self.open_or_switch(&entry.path);
+                    }
+                }
+                self.needs_redraw = true;
+                return;
+            }
+        }
+        // Minimap strip: click/drag jumps the focused pane.
+        if let Some((mx, my, mw, mh)) = self.minimap_rect {
+            let (xf, yf) = (x as f32, y as f32);
+            if xf >= mx && xf < mx + mw && yf >= my && yf < my + mh {
+                self.minimap_drag = true;
+                self.apply_minimap_point(yf);
+                return;
+            }
+        }
+        if let Some(console_top) = self.python_console_top() {
+            if (y as f32) >= console_top {
+                self.on_py_console_mouse_down(x, y);
+                return;
+            }
+        }
+        if self.find_files.is_open() && (y as f32) < self.text_top {
+            self.on_ff_mouse_down(x, y);
+            return;
+        }
+        if self.picker.is_open() && (y as f32) < self.text_top {
+            self.on_picker_mouse_down(x, y);
+            return;
+        }
+        if self.find_bar.is_open() && (y as f32) < self.text_top {
+            self.on_bar_mouse_down(x, y);
+            return;
+        }
+        let Some((hit_tab, hit)) = self.char_at_point_pane(x, y) else {
+            return;
+        };
+        // Clicking the unfocused pane focuses it first (active
+        // mirrors the focused pane, so routing below is unchanged).
+        if self.split.is_some_and(|s| s.focused() != hit_tab) {
+            let right = self.split.is_some_and(|s| s.right == hit_tab);
+            self.focus_pane(right);
+        }
+        // Cmd+click (or Ctrl+click) a word in the editor area =
+        // Goto Definition (tab-bar Cmd+click keeps Phase 2 meaning).
+        if self.modifiers.super_key() || self.modifiers.control_key() {
+            self.goto_definition_at(hit_tab, hit, false);
+            return;
+        }
+        self.drag_tab = Some(hit_tab);
+        // Click counting (winit does not provide it): same spot
+        // within 500ms increments 1 -> 2 (word) -> 3 (line) -> cycles.
+        let now = Instant::now();
+        let count = match self.last_click {
+            Some((t, lx, ly))
+                if now.duration_since(t).as_millis() < 500
+                    && (lx - x).abs() < 6.0
+                    && (ly - y).abs() < 6.0 =>
+            {
+                (self.last_click_count % 3) + 1
+            }
+            _ => 1,
+        };
+        self.last_click = Some((now, x, y));
+        self.last_click_count = count;
+
+        let alt = self.modifiers.alt_key();
+        let shift = self.modifiers.shift_key();
+        let editor = &mut self.active_tab_mut().editor;
+        if alt && count == 1 {
+            let mut sels: Vec<Selection> = editor.selections().selections().to_vec();
+            let new_idx = sels.len();
+            sels.push(Selection::caret(hit));
+            editor.set_selections(SelectionSet::from_selections_with_primary(sels, new_idx));
+            self.drag_anchor = Some(hit);
+            // Option+drag from here becomes a column selection
+            // (live in CursorMoved); a plain Option+click with
+            // no drag keeps the add-caret behaviour above.
+            self.column_drag = Some((hit_tab, hit));
+        } else if shift {
+            let anchor = editor.primary_selection().map_or(hit, |s| s.anchor);
+            editor.set_selection(Selection::new(anchor, hit));
+            self.drag_anchor = Some(anchor);
+        } else if count == 2 {
+            let word = editor.buffer().word_range_at(hit);
+            editor.set_selection(Selection::new(word.start, word.end));
+            self.drag_anchor = Some(word.start);
+        } else if count >= 3 {
+            let buffer = editor.buffer();
+            let line = buffer.char_to_line(hit);
+            let range = buffer.line_content_range(line);
+            editor.set_selection(Selection::new(range.start, range.end));
+            self.drag_anchor = Some(range.start);
+        } else {
+            editor.set_selection(Selection::caret(hit));
+            self.drag_anchor = Some(hit);
+        }
+        self.needs_redraw = true;
+    }
+}
+
+/// Byte index in a line for an x offset relative to the line origin:
+/// the boundary nearest to `rel_x` (glyph midpoint rule).
+fn byte_at_x(bounds: &[GlyphBound], rel_x: f32, text_len_bytes: usize) -> usize {
+    for b in bounds {
+        if rel_x < b.x + b.w * 0.5 {
+            return b.start_byte;
+        }
+    }
+    bounds.last().map_or(text_len_bytes, |b| b.end_byte)
+}
+
+/// Lowercase letter for a physical A-Z key code, if any.
+fn physical_letter(code: winit::keyboard::KeyCode) -> Option<char> {
+    use winit::keyboard::KeyCode;
+    Some(match code {
+        KeyCode::KeyA => 'a',
+        KeyCode::KeyB => 'b',
+        KeyCode::KeyC => 'c',
+        KeyCode::KeyD => 'd',
+        KeyCode::KeyE => 'e',
+        KeyCode::KeyF => 'f',
+        KeyCode::KeyG => 'g',
+        KeyCode::KeyH => 'h',
+        KeyCode::KeyI => 'i',
+        KeyCode::KeyJ => 'j',
+        KeyCode::KeyK => 'k',
+        KeyCode::KeyL => 'l',
+        KeyCode::KeyM => 'm',
+        KeyCode::KeyN => 'n',
+        KeyCode::KeyO => 'o',
+        KeyCode::KeyP => 'p',
+        KeyCode::KeyQ => 'q',
+        KeyCode::KeyR => 'r',
+        KeyCode::KeyS => 's',
+        KeyCode::KeyT => 't',
+        KeyCode::KeyU => 'u',
+        KeyCode::KeyV => 'v',
+        KeyCode::KeyW => 'w',
+        KeyCode::KeyX => 'x',
+        KeyCode::KeyY => 'y',
+        KeyCode::KeyZ => 'z',
+        _ => return None,
+    })
+}
+
+/// Outcome of a key press for the event loop.
+enum KeyOutcome {
+    Unhandled,
+    Handled,
+    Quit,
+}
+
+impl App {
+    /// Movement/selection change (no text change): keep caret
+    /// visible and schedule a redraw.
+    fn move_active<F: FnOnce(&mut Editor)>(&mut self, f: F) {
+        // Caret movement (arrows, jumps, mouse-set selections via
+        // callers) closes the popup; typing reopens it through
+        // `edit_active` -> `refresh_completion`. Movement also
+        // ends any snippet field session (Esc/arrows cancel).
+        self.snippet_session = None;
+        self.completion.close();
+        let editor = &mut self.active_tab_mut().editor;
+        f(editor);
+        self.ensure_caret_visible();
+        self.sync_find_current();
+        self.needs_redraw = true;
+    }
+
+    fn copy_selection(&mut self) {
+        let editor = &self.active_tab().editor;
+        let parts: Vec<String> = editor
+            .selections()
+            .selections()
+            .iter()
+            .filter(|s| !s.is_caret())
+            .map(|s| editor.buffer().slice(s.range()))
+            .collect();
+        if parts.is_empty() {
+            return;
+        }
+        let text = parts.join("\n");
+        self.internal_clipboard = text.clone();
+        if let Some(clipboard) = &mut self.clipboard {
+            let _ = clipboard.set_text(text);
+        }
+    }
+
+    fn clipboard_text(&mut self) -> String {
+        self.clipboard
+            .as_mut()
+            .and_then(|c| c.get_text().ok())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.internal_clipboard.clone())
+    }
+
+    fn paste(&mut self) {
+        let text = self.clipboard_text();
+        if !text.is_empty() {
+            self.edit_active(|e| e.insert(&text));
+        }
+    }
+
+    /// Enter: newline plus the current line's indent (plus one extra
+    /// unit after a line ending in an opening bracket or `:`).
+    fn insert_enter(&mut self) {
+        let unit = indent_unit(&self.active_tab().editor);
+        let (indent, extra) = {
+            let editor = &self.active_tab().editor;
+            let head = editor.primary_selection().map_or(0, |s| s.head);
+            let (line, _) = editor.buffer().char_to_line_col(head);
+            let content = editor.buffer().line_content(line);
+            let indent: String = content
+                .chars()
+                .take_while(|c| *c == ' ' || *c == '\t')
+                .collect();
+            let extra = if content.trim_end().ends_with(['{', '(', '[', ':']) {
+                unit
+            } else {
+                ""
+            };
+            (indent, extra)
+        };
+        let text = format!("\n{indent}{extra}");
+        self.edit_active(|e| e.insert(&text));
+    }
+
+    /// Indents lines touched by the selections, or inserts one indent
+    /// unit at carets.
+    fn indent_selection(&mut self) {
+        let unit = indent_unit(&self.active_tab().editor);
+        let editor = &self.active_tab().editor;
+        let all_carets = editor
+            .selections()
+            .selections()
+            .iter()
+            .all(|s| s.is_caret());
+        if all_carets {
+            self.edit_active(|e| e.insert(unit));
+            return;
+        }
+        let lines = touched_lines(editor);
+        let edits: Vec<(std::ops::Range<usize>, String)> = lines
+            .iter()
+            .map(|&line| {
+                let at = editor.buffer().line_to_char(line);
+                (at..at, unit.to_string())
+            })
+            .collect();
+        self.edit_active(|e| e.apply_edits(edits, None));
+    }
+
+    /// Removes up to one indent unit from lines touched by the
+    /// selections.
+    fn dedent_selection(&mut self) {
+        let editor = &self.active_tab().editor;
+        let lines = touched_lines(editor);
+        let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        for line in lines {
+            let content = editor.buffer().line_content(line);
+            let remove = if let Some(rest) = content.strip_prefix('\t') {
+                let _ = rest;
+                1
+            } else {
+                content.chars().take_while(|c| *c == ' ').take(4).count()
+            };
+            if remove > 0 {
+                let at = editor.buffer().line_to_char(line);
+                edits.push((at..at + remove, String::new()));
+            }
+        }
+        if !edits.is_empty() {
+            self.edit_active(|e| e.apply_edits(edits, None));
+        }
+    }
+
+    /// Maps a winit key event to the GUI-free [`KeyChord`] the overlay
+    /// logic consumes. With Cmd/Alt/Ctrl held, letters come from the
+    /// physical key so macOS Option-layer characters (Opt+C = "ç")
+    /// cannot disguise the intended letter.
+    fn key_chord(&self, event: &winit::event::KeyEvent) -> KeyChord {
+        let mut chord = KeyChord {
+            cmd: self.modifiers.super_key(),
+            alt: self.modifiers.alt_key(),
+            shift: self.modifiers.shift_key(),
+            ctrl: self.modifiers.control_key(),
+            key: KeyKind::Other,
+        };
+        // Cmd+Alt+Backslash (split toggle): macOS Option-layer may
+        // disguise the logical character, so map from the physical
+        // key when Cmd+Alt are held. Plain `\` typing is untouched.
+        if chord.cmd && chord.alt {
+            let is_backslash = matches!(
+                event.physical_key,
+                winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Backslash)
+            );
+            if is_backslash {
+                chord.key = KeyKind::Backslash;
+                return chord;
+            }
+        }
+        chord.key = match &event.logical_key {
+            Key::Character(text) => {
+                let mut c = text.chars().next().unwrap_or('\0');
+                if chord.cmd || chord.alt || chord.ctrl {
+                    let physical = match event.physical_key {
+                        winit::keyboard::PhysicalKey::Code(code) => physical_letter(code),
+                        _ => None,
+                    };
+                    c = physical.unwrap_or_else(|| c.to_ascii_lowercase());
+                }
+                KeyKind::Character(c)
+            }
+            Key::Named(named) => match named {
+                NamedKey::Enter => KeyKind::Enter,
+                NamedKey::Escape => KeyKind::Escape,
+                NamedKey::Backspace => KeyKind::Backspace,
+                NamedKey::Delete => KeyKind::Delete,
+                NamedKey::ArrowLeft => KeyKind::ArrowLeft,
+                NamedKey::ArrowRight => KeyKind::ArrowRight,
+                NamedKey::ArrowUp => KeyKind::ArrowUp,
+                NamedKey::ArrowDown => KeyKind::ArrowDown,
+                NamedKey::Home => KeyKind::Home,
+                NamedKey::End => KeyKind::End,
+                NamedKey::Tab => KeyKind::Tab,
+                NamedKey::F12 => KeyKind::F12,
+                NamedKey::F11 => KeyKind::F11,
+                _ => KeyKind::Other,
+            },
+            _ => KeyKind::Other,
+        };
+        chord
+    }
+
+    /// Arms the chord guard with this press's physical key (used
+    /// when the press opens the picker via a chord, Phase 5).
+    fn arm_chord_guard(&mut self, event: &winit::event::KeyEvent) {
+        if let winit::keyboard::PhysicalKey::Code(code) = event.physical_key {
+            self.chord_guard.arm(code);
+        }
+    }
+
+    /// Handles one key press. Named keys and shortcuts first; plain
+    /// text insertion last (suppressed under Cmd/Ctrl and while an
+    /// IME preedit is composing — commits arrive via `Ime::Commit`).
+    fn on_key(&mut self, event: &winit::event::KeyEvent) -> KeyOutcome {
+        // Any key hides the hover popup and clears the notice
+        // (actions below may set a fresh one).
+        self.hover.hide();
+        self.notice = None;
+        // A guard left over from a picker that has since closed
+        // (its opening key's release missed) must not suppress
+        // fresh typing.
+        if !self.picker.is_open() {
+            self.chord_guard.clear();
+        }
+        let chord = self.key_chord(event);
+        // User key bindings (keybindings.json) dispatch through
+        // the commands registry BEFORE the built-in editor
+        // shortcuts below, so a remap always wins. Scoped to
+        // editor focus (no text overlay, no IME preedit) so the
+        // find/picker fields keep their own keys, and the lookup
+        // itself refuses plain typing chords.
+        if !self.overlay_open() && self.preedit.is_none() {
+            if let Some(action) = self.keybindings.lookup(&chord) {
+                self.dispatch_command(action);
+                return KeyOutcome::Handled;
+            }
+        }
+        // Cmd+Shift+M toggles macro recording (start when idle,
+        // stop + persist when recording; ignored during playback).
+        // Checked after user keybindings, so a keybindings.json
+        // remap of the same chord wins. Cmd+Q stays quit.
+        if chord.cmd
+            && chord.shift
+            && !chord.alt
+            && !chord.ctrl
+            && matches!(chord.key, KeyKind::Character('m'))
+        {
+            if !self.macro_playing {
+                self.toggle_macro_recording();
+            }
+            return KeyOutcome::Handled;
+        }
+        // Shift+F11 toggles Distraction-Free (Zen) from any
+        // overlay state; checked after user keybindings so a
+        // keybindings.json remap of the same chord wins. Esc
+        // exits Zen in the editor Escape path below (overlays
+        // and the completion popup keep their own Esc first).
+        if chord.shift && !chord.cmd && !chord.alt && !chord.ctrl && chord.key == KeyKind::F11 {
+            self.toggle_zen();
+            return KeyOutcome::Handled;
+        }
+        // Cmd+Shift+F toggles Find in Files from any overlay state
+        // (the panel's own Esc/`Cmd+Shift+F` close lives in its
+        // handle_key below; this covers picker/find-bar focus).
+        if chord.cmd
+            && chord.shift
+            && !chord.alt
+            && !chord.ctrl
+            && matches!(chord.key, KeyKind::Character('f'))
+        {
+            if self.find_files.is_open() {
+                self.find_files.close();
+                self.needs_redraw = true;
+            } else {
+                self.open_find_files(false);
+            }
+            return KeyOutcome::Handled;
+        }
+        // Cmd+T (new tab), Cmd+N (new window), Cmd+Shift+S (save as)
+        // and Ctrl+S (save alias): winit fallback for the File-menu
+        // accelerators (macOS menus normally consume these chords
+        // before winit sees them, and dispatch through the menu ids
+        // instead). Checked after user keybindings, from any overlay
+        // state, like Cmd+Shift+F above; the dispatched actions
+        // clear overlays themselves where needed. Ctrl+S is an alias
+        // only — Cmd+S stays the primary/menu save chord.
+        if chord.cmd && !chord.alt && !chord.ctrl && !chord.shift {
+            match chord.key {
+                KeyKind::Character('t') => {
+                    self.dispatch_command(CommandAction::NewTab);
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::Character('n') => {
+                    self.dispatch_command(CommandAction::NewWindow);
+                    return KeyOutcome::Handled;
+                }
+                _ => {}
+            }
+        }
+        if chord.cmd
+            && chord.shift
+            && !chord.alt
+            && !chord.ctrl
+            && matches!(chord.key, KeyKind::Character('s'))
+        {
+            self.dispatch_command(CommandAction::SaveAs);
+            return KeyOutcome::Handled;
+        }
+        if chord.ctrl
+            && !chord.cmd
+            && !chord.alt
+            && !chord.shift
+            && matches!(chord.key, KeyKind::Character('s'))
+        {
+            self.dispatch_command(CommandAction::Save);
+            return KeyOutcome::Handled;
+        }
+        // Autocomplete popup keys (editor focus only — no overlay,
+        // popup computed for the active tab, plain keys only):
+        // Up/Down move, Enter/Tab accept, Esc dismiss+suppress,
+        // F12 definition peek. Everything else falls through to
+        // the normal editor paths below (typing refreshes via
+        // `edit_active`; caret moves close via `move_active`).
+        if !self.overlay_open()
+            && self.preedit.is_none()
+            && self.completion.is_open()
+            && self.completion.tab() == Some(self.active.min(self.tabs.len().saturating_sub(1)))
+            && !chord.cmd
+            && !chord.alt
+            && !chord.ctrl
+        {
+            match chord.key {
+                KeyKind::ArrowUp if !chord.shift => {
+                    self.completion.move_up();
+                    self.needs_redraw = true;
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::ArrowDown if !chord.shift => {
+                    self.completion.move_down();
+                    self.needs_redraw = true;
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::Enter | KeyKind::Tab if !chord.shift => {
+                    let idx = self.completion.selected_index();
+                    self.accept_completion(idx);
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::Escape if !chord.shift => {
+                    self.completion.dismiss();
+                    self.needs_redraw = true;
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::F12 if !chord.shift => {
+                    self.completion_definition_peek();
+                    return KeyOutcome::Handled;
+                }
+                _ => {}
+            }
+        }
+        // Phase 5 chord-leak guard: while the physical key that
+        // opened the picker is still held, plain character presses
+        // belong to that chord (key repeats / entangled synthetic
+        // events) and must not land in the picker filter. Named
+        // keys and Cmd/Alt/Ctrl chords are unaffected; genuine
+        // typing resumes once the opening key is released (the
+        // guard clears on its release in `window_event`).
+        if self.picker.is_open()
+            && !chord.cmd
+            && !chord.alt
+            && !chord.ctrl
+            && matches!(chord.key, KeyKind::Character(_))
+            && self.chord_guard.suppresses_press(&event.physical_key)
+        {
+            return KeyOutcome::Handled;
+        }
+        if self.picker.is_open() {
+            // Clipboard commands act on the picker input, not the
+            // text (mirrors the find-bar scoping).
+            if chord.cmd && !chord.alt && !chord.ctrl {
+                match chord.key {
+                    KeyKind::Character('v') => {
+                        let text = self.clipboard_text();
+                        if self.picker.insert_text(&text) {
+                            self.refresh_picker();
+                        }
+                        self.needs_redraw = true;
+                        return KeyOutcome::Handled;
+                    }
+                    KeyKind::Character('c') | KeyKind::Character('x') => {
+                        let cut = chord.key == KeyKind::Character('x');
+                        let input = self.picker.input().clone();
+                        let sel = input.selection_range();
+                        let text: String = input
+                            .text()
+                            .chars()
+                            .skip(sel.start)
+                            .take(sel.len())
+                            .collect();
+                        if !text.is_empty() {
+                            self.internal_clipboard = text.clone();
+                            if let Some(clipboard) = &mut self.clipboard {
+                                let _ = clipboard.set_text(text);
+                            }
+                        }
+                        if cut && self.picker.insert_text("") {
+                            self.refresh_picker();
+                        }
+                        self.needs_redraw = true;
+                        return KeyOutcome::Handled;
+                    }
+                    _ => {}
+                }
+            }
+            // The picker takes the key unless it explicitly hands
+            // it back (editor commands like Cmd+Z / Cmd+S).
+            match self.picker.handle_key(&chord) {
+                PickerAction::Unhandled => {}
+                action => {
+                    self.execute_picker_action(action);
+                    return KeyOutcome::Handled;
+                }
+            }
+        } else if self.find_files.is_open() {
+            // Clipboard commands act on the focused panel field.
+            if chord.cmd && !chord.alt && !chord.ctrl {
+                match chord.key {
+                    KeyKind::Character('v') => {
+                        let text = self.clipboard_text();
+                        if self.find_files.insert_focused_text(&text)
+                            && self.find_files.focus() != FindFilesFocus::Replace
+                        {
+                            self.refresh_find_files_search();
+                        }
+                        self.needs_redraw = true;
+                        return KeyOutcome::Handled;
+                    }
+                    KeyKind::Character('c') | KeyKind::Character('x') => {
+                        let cut = chord.key == KeyKind::Character('x');
+                        let input = self.find_files.focused_input();
+                        let sel = input.selection_range();
+                        let text: String = input
+                            .text()
+                            .chars()
+                            .skip(sel.start)
+                            .take(sel.len())
+                            .collect();
+                        if !text.is_empty() {
+                            self.internal_clipboard = text.clone();
+                            if let Some(clipboard) = &mut self.clipboard {
+                                let _ = clipboard.set_text(text);
+                            }
+                        }
+                        if cut
+                            && self.find_files.insert_focused_text("")
+                            && self.find_files.focus() != FindFilesFocus::Replace
+                        {
+                            self.refresh_find_files_search();
+                        }
+                        self.needs_redraw = true;
+                        return KeyOutcome::Handled;
+                    }
+                    _ => {}
+                }
+            }
+            // The panel takes the key unless it explicitly hands
+            // it back (editor commands like Cmd+Z / Cmd+S).
+            match self.find_files.handle_key(&chord) {
+                FindFilesAction::Unhandled => {}
+                action => {
+                    self.execute_ff_action(action);
+                    return KeyOutcome::Handled;
+                }
+            }
+        } else if self.find_bar.is_open() {
+            // Clipboard commands act on the focused field, not the text.
+            if chord.cmd && !chord.alt && !chord.ctrl {
+                match chord.key {
+                    KeyKind::Character('v') => {
+                        let text = self.clipboard_text();
+                        if self.find_bar.insert_focused_text(&text) {
+                            self.refresh_find_matches();
+                        }
+                        self.needs_redraw = true;
+                        return KeyOutcome::Handled;
+                    }
+                    KeyKind::Character('c') | KeyKind::Character('x') => {
+                        let cut = chord.key == KeyKind::Character('x');
+                        let input = self.find_bar.focused_input();
+                        let sel = input.selection_range();
+                        let text: String = input
+                            .text()
+                            .chars()
+                            .skip(sel.start)
+                            .take(sel.len())
+                            .collect();
+                        if !text.is_empty() {
+                            self.internal_clipboard = text.clone();
+                            if let Some(clipboard) = &mut self.clipboard {
+                                let _ = clipboard.set_text(text);
+                            }
+                        }
+                        if cut && self.find_bar.insert_focused_text("") {
+                            self.refresh_find_matches();
+                        }
+                        self.needs_redraw = true;
+                        return KeyOutcome::Handled;
+                    }
+                    _ => {}
+                }
+            }
+            // The bar takes the key unless it explicitly hands it back
+            // (editor commands like Cmd+Z / Cmd+S, text-area arrows).
+            match self.find_bar.handle_key(&chord) {
+                OverlayAction::Unhandled => {}
+                action => {
+                    self.execute_bar_action(action);
+                    return KeyOutcome::Handled;
+                }
+            }
+        } else if self.python_console_open() {
+            // The console panel owns the keyboard while open
+            // (Enter evaluates, Esc closes — see the helper).
+            return self.on_python_console_key(&chord);
+        } else {
+            // Ctrl+G = goto line (opens Goto Anything at ':').
+            if chord.ctrl
+                && !chord.cmd
+                && !chord.alt
+                && matches!(chord.key, KeyKind::Character('g'))
+            {
+                self.arm_chord_guard(event);
+                self.open_goto_picker(":");
+                return KeyOutcome::Handled;
+            }
+            // Ctrl+Shift+R = Goto Symbol in Project (index-backed '@').
+            if chord.ctrl
+                && chord.shift
+                && !chord.cmd
+                && !chord.alt
+                && matches!(chord.key, KeyKind::Character('r'))
+            {
+                self.arm_chord_guard(event);
+                self.open_goto_picker("@");
+                return KeyOutcome::Handled;
+            }
+            match self.chord_tracker.on_editor_key(&chord) {
+                ChordStep::Pending => return KeyOutcome::Handled,
+                ChordStep::SkipOccurrence => {
+                    self.move_active(|e| {
+                        crate::overlay::skip_occurrence(e);
+                    });
+                    return KeyOutcome::Handled;
+                }
+                ChordStep::ToggleSidebar => {
+                    self.toggle_sidebar();
+                    return KeyOutcome::Handled;
+                }
+                ChordStep::Normal => {}
+            }
+            // Cmd+Alt+Backslash = toggle the vertical split.
+            if SplitPanes::is_split_toggle_chord(&chord) {
+                self.toggle_split();
+                return KeyOutcome::Handled;
+            }
+            if chord.cmd && !chord.ctrl {
+                match (chord.alt, chord.shift, chord.key) {
+                    (false, false, KeyKind::Character('f')) => {
+                        self.open_find_bar(false);
+                        return KeyOutcome::Handled;
+                    }
+                    (true, false, KeyKind::Character('f')) => {
+                        self.open_find_bar(true);
+                        return KeyOutcome::Handled;
+                    }
+                    (false, true, KeyKind::Character('f')) => {
+                        self.open_find_files(false);
+                        return KeyOutcome::Handled;
+                    }
+                    (false, false, KeyKind::Character('d')) => {
+                        self.move_active(|e| {
+                            crate::overlay::add_next_occurrence(e);
+                        });
+                        return KeyOutcome::Handled;
+                    }
+                    (false, true, KeyKind::Character('l')) => {
+                        self.move_active(|e| {
+                            crate::overlay::split_selections_into_lines(e);
+                        });
+                        return KeyOutcome::Handled;
+                    }
+                    (false, false, KeyKind::Character('p')) => {
+                        self.arm_chord_guard(event);
+                        self.open_goto_picker("");
+                        return KeyOutcome::Handled;
+                    }
+                    (false, true, KeyKind::Character('p')) => {
+                        self.arm_chord_guard(event);
+                        self.open_palette_picker();
+                        return KeyOutcome::Handled;
+                    }
+                    (false, false, KeyKind::Character('r')) => {
+                        self.arm_chord_guard(event);
+                        self.open_goto_picker("@");
+                        return KeyOutcome::Handled;
+                    }
+                    (false, false, KeyKind::Character('g')) => {
+                        self.arm_chord_guard(event);
+                        self.open_goto_picker(":");
+                        return KeyOutcome::Handled;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // F12 = Goto Definition, Shift+F12 = Goto References
+        // (also reached when a picker/bar handed the key back).
+        if chord.key == KeyKind::F12 && !chord.cmd && !chord.alt && !chord.ctrl {
+            if chord.shift {
+                self.goto_references_at_caret();
+            } else {
+                self.goto_definition_at_caret(false);
+            }
+            return KeyOutcome::Handled;
+        }
+        let cmd = self.modifiers.super_key();
+        let ctrl = self.modifiers.control_key();
+        let alt = self.modifiers.alt_key();
+        let shift = self.modifiers.shift_key();
+
+        if let Key::Character(text) = &event.logical_key {
+            if cmd {
+                match text.to_lowercase().as_str() {
+                    "z" if shift => {
+                        self.edit_active(|e| e.redo());
+                        return KeyOutcome::Handled;
+                    }
+                    "z" => {
+                        self.edit_active(|e| e.undo());
+                        return KeyOutcome::Handled;
+                    }
+                    "y" => {
+                        self.edit_active(|e| e.redo());
+                        return KeyOutcome::Handled;
+                    }
+                    "a" => {
+                        self.move_active(|e| e.select_all());
+                        return KeyOutcome::Handled;
+                    }
+                    "s" => {
+                        self.save_active();
+                        return KeyOutcome::Handled;
+                    }
+                    "c" => {
+                        self.copy_selection();
+                        return KeyOutcome::Handled;
+                    }
+                    "x" => {
+                        self.copy_selection();
+                        self.edit_active(|e| e.delete_selection());
+                        return KeyOutcome::Handled;
+                    }
+                    "v" => {
+                        self.paste();
+                        return KeyOutcome::Handled;
+                    }
+                    "w" => {
+                        let idx = self.active;
+                        self.close_tab(idx);
+                        return KeyOutcome::Handled;
+                    }
+                    "q" => return KeyOutcome::Quit,
+                    "/" => {
+                        if let Some(tokens) = comment_tokens(self.active_tab().language) {
+                            self.edit_active(|e| e.toggle_comment(&tokens));
+                        }
+                        return KeyOutcome::Handled;
+                    }
+                    "d" if shift => {
+                        self.edit_active(|e| e.duplicate_lines());
+                        return KeyOutcome::Handled;
+                    }
+                    _ => return KeyOutcome::Handled,
+                }
+            }
+            if ctrl {
+                match text.to_lowercase().as_str() {
+                    "a" => self.move_active(|e| e.move_to_line_start(shift)),
+                    "e" => self.move_active(|e| e.move_to_line_end(shift)),
+                    "k" => {
+                        self.edit_active(|e| e.delete_to_line_end());
+                    }
+                    "u" => {
+                        self.edit_active(|e| e.delete_to_line_start());
+                    }
+                    "w" => {
+                        self.edit_active(|e| e.delete_word_backward());
+                    }
+                    // Ctrl+S = save alias (also handled earlier in
+                    // on_key, from any overlay state).
+                    "s" => {
+                        self.save_active();
+                    }
+                    _ => {}
+                }
+                return KeyOutcome::Handled;
+            }
+        }
+
+        if let Key::Named(named) = &event.logical_key {
+            let page = {
+                let visible = (self.text_height / self.line_height().max(1.0)) as i32;
+                visible.max(1)
+            };
+            match named {
+                NamedKey::ArrowLeft if alt => self.move_active(|e| e.move_word_left(shift)),
+                NamedKey::ArrowRight if alt => self.move_active(|e| e.move_word_right(shift)),
+                NamedKey::ArrowLeft if cmd => self.move_active(|e| e.move_to_line_start(shift)),
+                NamedKey::ArrowRight if cmd => self.move_active(|e| e.move_to_line_end(shift)),
+                NamedKey::ArrowLeft => self.move_active(|e| e.move_left(shift)),
+                NamedKey::ArrowRight => self.move_active(|e| e.move_right(shift)),
+                NamedKey::ArrowUp if cmd => self.move_active(|e| e.move_to_document_start(shift)),
+                NamedKey::ArrowDown if cmd => self.move_active(|e| e.move_to_document_end(shift)),
+                NamedKey::ArrowUp if alt => {
+                    self.edit_active(|e| e.move_lines_up());
+                }
+                NamedKey::ArrowDown if alt => {
+                    self.edit_active(|e| e.move_lines_down());
+                }
+                NamedKey::ArrowUp => self.move_active(|e| e.move_line_up(shift)),
+                NamedKey::ArrowDown => self.move_active(|e| e.move_line_down(shift)),
+                NamedKey::PageUp => {
+                    self.move_active(|e| e.move_selections(Movement::Lines(-page), shift))
+                }
+                NamedKey::PageDown => {
+                    self.move_active(|e| e.move_selections(Movement::Lines(page), shift))
+                }
+                NamedKey::Home => self.move_active(|e| e.move_to_smart_home(shift)),
+                NamedKey::End => self.move_active(|e| e.move_to_line_end(shift)),
+                NamedKey::Backspace if alt => {
+                    self.edit_active(|e| e.delete_word_backward());
+                }
+                NamedKey::Backspace if cmd => {
+                    self.edit_active(|e| e.delete_to_line_start());
+                }
+                NamedKey::Backspace => {
+                    self.edit_active(|e| e.delete_backward());
+                }
+                NamedKey::Delete if alt => {
+                    self.edit_active(|e| e.delete_word_forward());
+                }
+                NamedKey::Delete if cmd => {
+                    self.edit_active(|e| e.delete_to_line_end());
+                }
+                NamedKey::Delete => {
+                    self.edit_active(|e| e.delete_forward());
+                }
+                NamedKey::Enter => self.insert_enter(),
+                NamedKey::Tab if shift => {
+                    self.snippet_session = None;
+                    self.dedent_selection();
+                }
+                // Tab expands a snippet trigger / cycles snippet
+                // fields when applicable; otherwise the Phase 1-3
+                // indent behaviour below.
+                NamedKey::Tab => {
+                    if !self.snippet_tab() {
+                        self.indent_selection();
+                    }
+                }
+                NamedKey::Escape => {
+                    self.preedit = None;
+                    if self.zen {
+                        self.toggle_zen();
+                    } else {
+                        self.move_active(|e| {
+                            if let Some(sel) = e.primary_selection() {
+                                e.set_selection(Selection::caret(sel.head));
+                            }
+                        });
+                    }
+                }
+                _ => return KeyOutcome::Unhandled,
+            }
+            return KeyOutcome::Handled;
+        }
+
+        if self.preedit.is_some() {
+            return KeyOutcome::Handled;
+        }
+        if self.find_bar.is_open()
+            || self.picker.is_open()
+            || self.find_files.is_open()
+            || self.python_console_open()
+        {
+            // The bar/picker/panel/console owns typing while open; never leak
+            // field-bound characters (e.g. Alt+letter) into the editor.
+            return KeyOutcome::Handled;
+        }
+        if let Some(text) = &event.text {
+            let text = text.as_str();
+            if !text.is_empty() && !text.chars().any(char::is_control) {
+                self.edit_active(|e| e.insert(text));
+                return KeyOutcome::Handled;
+            }
+        }
+        KeyOutcome::Unhandled
+    }
+}
+
+/// The single char-range edit that turns `old` into `new`
+/// (common prefix/suffix trimmed): the replaced range in `old`
+/// plus the inserted char count. Used to keep snippet tab-stop
+/// ranges in sync with arbitrary buffer edits.
+fn text_diff_edit(old: &str, new: &str) -> (std::ops::Range<usize>, usize) {
+    let old_chars: Vec<char> = old.chars().collect();
+    let new_chars: Vec<char> = new.chars().collect();
+    let mut prefix = 0;
+    while prefix < old_chars.len()
+        && prefix < new_chars.len()
+        && old_chars[prefix] == new_chars[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_chars.len() - prefix
+        && suffix < new_chars.len() - prefix
+        && old_chars[old_chars.len() - 1 - suffix] == new_chars[new_chars.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    (
+        prefix..old_chars.len() - suffix,
+        new_chars.len() - prefix - suffix,
+    )
+}
+
+/// Lines touched by any selection (a selection ending exactly at a
+/// line start does not touch that last line, Sublime-style).
+fn touched_lines(editor: &Editor) -> Vec<usize> {
+    let buffer = editor.buffer();
+    let mut lines: Vec<usize> = Vec::new();
+    for sel in editor.selections().selections() {
+        let start_line = buffer.char_to_line(sel.start());
+        let mut end_line = buffer.char_to_line(sel.end());
+        if sel.end() > sel.start() && buffer.char_to_line_col(sel.end()).1 == 0 {
+            end_line = end_line.saturating_sub(1);
+        }
+        for line in start_line..=end_line {
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+    }
+    lines.sort_unstable();
+    lines
+}
+
+/// The indent unit the buffer uses: a tab if any line is tab-indented,
+/// otherwise four spaces.
+fn indent_unit(editor: &Editor) -> &'static str {
+    let buffer = editor.buffer();
+    for line in 0..buffer.len_lines() {
+        if buffer.line_content(line).starts_with('\t') {
+            return "\t";
+        }
+    }
+    "    "
+}
+
+impl ApplicationHandler<muda::MenuEvent> for App {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: muda::MenuEvent) {
+        // Native menu activations forwarded from muda's global
+        // handler through the winit proxy (see `run_editor`).
+        if self.dispatch_menu_event(event.id.as_ref()) {
+            event_loop.exit();
+            return;
+        }
+        if self.needs_redraw {
+            self.request_redraw();
+        }
+    }
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        let attributes = WindowAttributes::default()
+            .with_title("editor")
+            .with_inner_size(winit::dpi::LogicalSize::new(1100.0, 750.0));
+        let window = match event_loop.create_window(attributes) {
+            Ok(w) => std::sync::Arc::new(w),
+            Err(e) => {
+                self.setup_error = Some(format!("could not create window: {e}"));
+                event_loop.exit();
+                return;
+            }
+        };
+        self.scale = window.scale_factor();
+        let size = window.inner_size();
+        self.size_phys = (size.width, size.height);
+        window.set_ime_allowed(true);
+        self.char_width = self.probe_char_width();
+        // Native menu bar (main thread here, as muda requires on
+        // macOS). Failure is non-fatal: the editor runs menu-less.
+        self.build_native_menu();
+
+        // "auto" theme: resolve once against the live window's
+        // macOS appearance (winit 0.30 reports it on macOS and
+        // sends ThemeChanged on later switches).
+        if self.theme_auto {
+            self.theme = match window.theme() {
+                Some(winit::window::Theme::Light) => Theme::light(),
+                _ => Theme::dark(),
+            };
+        }
+
+        // Directory arguments set the workspace root (see App::new)
+        // instead of opening as (unreadable) file tabs. With no CLI
+        // file args, the live session's tabs are restored instead
+        // (dirty contents, carets, active tab, split pair).
+        if !self.restore_tabs.is_empty() {
+            let restored: Vec<Tab> = self.restore_tabs.iter().map(Tab::restored).collect();
+            self.tabs = restored;
+            self.active = self.restore_active.min(self.tabs.len().saturating_sub(1));
+            if let Some(saved_split) = self.restore_split {
+                let split = SplitPanes {
+                    left: saved_split.left,
+                    right: saved_split.right,
+                    focus_right: saved_split.focus_right,
+                };
+                // Keep the split invariant: `active` is the
+                // focused pane's tab.
+                self.active = split.focused();
+                self.split = Some(split);
+            }
+            self.restore_tabs = Vec::new();
+        } else {
+            let file_paths: Vec<&PathBuf> =
+                self.initial_paths.iter().filter(|p| !p.is_dir()).collect();
+            if file_paths.is_empty() {
+                self.tabs.push(Tab::new(None));
+            } else {
+                for path in file_paths {
+                    self.tabs.push(Tab::new(Some(path.clone())));
+                }
+            }
+        }
+        for tab in &mut self.tabs {
+            tab.sync_syntax(&mut self.syntax, "");
+        }
+        // Latch the startup snapshot so the debounce does not
+        // rewrite an identical session file just for launching;
+        // quit still writes, and any later change re-arms it.
+        self.session_signature = Some(self.session_signature());
+
+        match Gpu::new(window.clone()) {
+            Ok(gpu) => self.gpu = Some(gpu),
+            Err(e) => {
+                self.setup_error = Some(format!("could not initialise GPU: {e}"));
+                event_loop.exit();
+                return;
+            }
+        }
+        self.window = Some(window);
+        crate::timing::milestone("window_created");
+        self.refresh_git(); // branch in the status bar from the start
+        self.needs_redraw = true;
+        self.update_title();
+        self.request_redraw();
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Idle tick: collect background results / hover dwell and
+        // schedule the next wakeup (index/search polling cadence
+        // or the hover deadline) instead of busy-looping.
+        self.poll_background();
+        let now = Instant::now();
+        let mut wake: Option<Instant> = None;
+        if self.background_busy() {
+            wake = Some(now + Duration::from_millis(BACKGROUND_POLL_MS));
+        }
+        // Live-session debounce: writes `session.json` once
+        // changes settle (dirty flag = signature drift from the
+        // last written snapshot) and schedules the wakeup.
+        if let Some(deadline) = self.session_poll_deadline() {
+            wake = Some(wake.map_or(deadline, |w| w.min(deadline)));
+        }
+        if let Some(deadline) = self.hover.deadline() {
+            wake = Some(wake.map_or(deadline, |w| w.min(deadline)));
+        }
+        match wake {
+            Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+        if self.needs_redraw {
+            self.request_redraw();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        self.poll_background();
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        match event {
+            WindowEvent::Resized(size) => {
+                self.size_phys = (size.width, size.height);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.resize(size.width, size.height);
+                }
+                self.needs_redraw = true;
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.scale = scale_factor;
+                self.char_width = self.probe_char_width();
+                let size = window.inner_size();
+                self.size_phys = (size.width, size.height);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.resize(size.width, size.height);
+                }
+                self.needs_redraw = true;
+            }
+            WindowEvent::CloseRequested => {
+                self.write_session();
+                event_loop.exit();
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                // macOS appearance switch (winit 0.30 on macOS):
+                // only the "auto" setting follows it.
+                if self.theme_auto {
+                    let (resolved, label) = match theme {
+                        winit::window::Theme::Light => (Theme::light(), "Light"),
+                        winit::window::Theme::Dark => (Theme::dark(), "Dark"),
+                    };
+                    self.theme = resolved;
+                    self.notice = Some(format!("Theme: {label} (auto)"));
+                    self.needs_redraw = true;
+                }
+            }
+            WindowEvent::KeyboardInput { event: key, .. } => {
+                if key.state == ElementState::Released {
+                    // Phase 5: releasing the picker-opening chord key
+                    // ends chord-leak suppression (genuine typing
+                    // into the picker resumes from here).
+                    self.chord_guard.on_release(&key.physical_key);
+                } else if key.state == ElementState::Pressed {
+                    let outcome = self.on_key(&key);
+                    if matches!(outcome, KeyOutcome::Quit) {
+                        self.write_session();
+                        event_loop.exit();
+                        return;
+                    }
+                }
+            }
+            WindowEvent::Ime(ime) => match ime {
+                Ime::Preedit(text, _cursor) => {
+                    // No preedit display inside the find bar / picker / panel
+                    // (commits still land in the focused field below).
+                    if !self.find_bar.is_open()
+                        && !self.picker.is_open()
+                        && !self.find_files.is_open()
+                        && !self.python_console_open()
+                    {
+                        self.preedit = if text.is_empty() { None } else { Some(text) };
+                        self.needs_redraw = true;
+                    }
+                }
+                Ime::Commit(text) => {
+                    self.preedit = None;
+                    if self.picker.is_open() {
+                        // Drop commits from the still-held opening
+                        // chord key (Phase 5 chord-leak guard).
+                        if !self.chord_guard.is_armed() && self.picker.insert_text(&text) {
+                            self.refresh_picker();
+                        }
+                        self.needs_redraw = true;
+                    } else if self.find_files.is_open() {
+                        if self.find_files.insert_focused_text(&text)
+                            && self.find_files.focus() != FindFilesFocus::Replace
+                        {
+                            self.refresh_find_files_search();
+                        }
+                        self.needs_redraw = true;
+                    } else if self.find_bar.is_open() {
+                        if self.find_bar.insert_focused_text(&text) {
+                            self.refresh_find_matches();
+                        }
+                        self.needs_redraw = true;
+                    } else if self.python_console_open() {
+                        self.insert_python_console_text(&text);
+                    } else if !text.is_empty() {
+                        self.edit_active(|e| e.insert(&text));
+                    }
+                }
+                Ime::Enabled => {}
+                Ime::Disabled => {
+                    self.preedit = None;
+                    self.needs_redraw = true;
+                }
+            },
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse_pos = (position.x, position.y);
+                // Hover dwell tracking (no drag, no picker/bar):
+                // record the word under the pointer; the popup
+                // itself is built in about_to_wait after ~600ms.
+                if !self.mouse_down && !self.minimap_drag {
+                    let over_chrome = self.picker.is_open()
+                        || self.find_bar.is_open()
+                        || self.find_files.is_open()
+                        || (position.y as f32) < self.text_top
+                        || self.sidebar_rect.is_some_and(|(sx, sy, sw, sh)| {
+                            let (xf, yf) = (position.x as f32, position.y as f32);
+                            xf >= sx && xf < sx + sw && yf >= sy && yf < sy + sh
+                        });
+                    if over_chrome {
+                        self.hover.hide();
+                    } else if let Some((tab_idx, ch)) =
+                        self.char_at_point_pane(position.x, position.y)
+                    {
+                        let word = self.tabs.get(tab_idx).and_then(|t| {
+                            let range = t.editor.buffer().word_range_at(ch);
+                            if range.is_empty() {
+                                None
+                            } else {
+                                Some(t.editor.buffer().slice(range))
+                            }
+                        });
+                        self.hover.on_motion(
+                            word,
+                            tab_idx,
+                            ch,
+                            position.x,
+                            position.y,
+                            Instant::now(),
+                        );
+                    } else {
+                        self.hover.hide();
+                    }
+                }
+                if self.minimap_drag {
+                    self.apply_minimap_point(position.y as f32);
+                } else if self.mouse_down && self.column_drag.is_some() {
+                    // Option+drag: live rectangular selection.
+                    let (drag_tab, anchor) = self.column_drag.unwrap();
+                    if let Some(hit) = self.char_at_point_for_tab(drag_tab, position.x, position.y)
+                    {
+                        if hit != anchor {
+                            if let Some(tab) = self.tabs.get_mut(drag_tab) {
+                                let set = crate::column::rect_selections(
+                                    tab.editor.buffer(),
+                                    anchor,
+                                    hit,
+                                );
+                                tab.editor.set_selections(set);
+                            }
+                            self.needs_redraw = true;
+                        }
+                    }
+                } else if self.mouse_down {
+                    let drag_tab = self.drag_tab.unwrap_or(self.active);
+                    if let (Some(anchor), Some(hit)) = (
+                        self.drag_anchor,
+                        self.char_at_point_for_tab(drag_tab, position.x, position.y),
+                    ) {
+                        if let Some(tab) = self.tabs.get_mut(drag_tab) {
+                            tab.editor.set_selection(Selection::new(anchor, hit));
+                        }
+                        self.needs_redraw = true;
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Left {
+                    match state {
+                        ElementState::Pressed => {
+                            self.mouse_down = true;
+                            let (x, y) = self.mouse_pos;
+                            self.on_mouse_down(x, y);
+                        }
+                        ElementState::Released => {
+                            self.mouse_down = false;
+                            self.drag_anchor = None;
+                            self.drag_tab = None;
+                            self.column_drag = None;
+                            self.minimap_drag = false;
+                        }
+                    }
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.hover.hide();
+                self.needs_redraw = true;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.hover.hide();
+                let line_h = self.line_height();
+                let dy_px = match delta {
+                    // Positive delta = scroll up (content moves down).
+                    MouseScrollDelta::LineDelta(_, lines) => lines * line_h,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+                };
+                let (mx, my) = (self.mouse_pos.0 as f32, self.mouse_pos.1 as f32);
+                let over_sidebar = self.sidebar_rect.is_some_and(|(sx, sy, sw, sh)| {
+                    mx >= sx && mx < sx + sw && my >= sy && my < sy + sh
+                });
+                if over_sidebar {
+                    let area_h = self.sidebar_rect.map_or(self.text_height, |r| r.3);
+                    let count = self.sidebar_entries.len().max(1);
+                    self.sidebar.scroll_by(-dy_px, area_h, line_h, count);
+                } else {
+                    // Scroll the pane under the pointer; outside
+                    // both pane rects, the focused pane.
+                    let in_rect = |rect: Option<(f32, f32, f32, f32)>| {
+                        rect.is_some_and(|(rx, ry, rw, rh)| {
+                            mx >= rx && mx < rx + rw && my >= ry && my < ry + rh
+                        })
+                    };
+                    let target_right = if self.split.is_some() && in_rect(self.right_pane_rect) {
+                        true
+                    } else if self.split.is_some() && in_rect(self.left_pane_rect) {
+                        false
+                    } else {
+                        self.focus_right_pane()
+                    };
+                    if target_right && self.split.is_some() {
+                        self.right_scroll_y = (self.right_scroll_y - dy_px).max(0.0);
+                    } else {
+                        self.scroll_y = (self.scroll_y - dy_px).max(0.0);
+                    }
+                }
+                self.needs_redraw = true;
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+            }
+            WindowEvent::RedrawRequested => {
+                if !self.needs_redraw || self.gpu.is_none() {
+                    return;
+                }
+                self.needs_redraw = false;
+                let quads = self.build_frame();
+                if let Some((cx, cy)) = self.caret_px {
+                    window.set_ime_cursor_area(
+                        winit::dpi::PhysicalPosition::new(cx, cy),
+                        winit::dpi::PhysicalSize::new(self.char_width, self.line_height()),
+                    );
+                }
+                let clear = rgba(self.theme.background, 1.0);
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.render(&quads, &mut self.atlas, clear);
+                }
+                if !self.first_frame_logged {
+                    self.first_frame_logged = true;
+                    crate::timing::milestone("first_frame");
+                }
+            }
+            _ => {}
+        }
+        if self.needs_redraw {
+            window.request_redraw();
+        }
+    }
+}
+
+/// Runs the editor event loop with `paths` opened as tabs (an empty
+/// list opens one untitled buffer, or restores the live session
+/// when the options carry a data directory) and `options` applied.
+pub fn run_editor(
+    paths: Vec<PathBuf>,
+    options: crate::UiOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    crate::timing::init();
+    let mut app = App::new(paths, options);
+    // User-event loop for native-menu activations: muda's global
+    // handler forwards each MenuEvent through the proxy so the
+    // winit loop wakes and `user_event` dispatches it.
+    let event_loop = EventLoop::<muda::MenuEvent>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    muda::MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
+        let _ = proxy.send_event(event);
+    })));
+    event_loop.run_app(&mut app)?;
+    match app.setup_error {
+        Some(message) => Err(message.into()),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_diff_describes_insert_replace_delete() {
+        assert_eq!(byte_diff("hello", "hello!"), (5, 5, "!".to_string()));
+        assert_eq!(byte_diff("hello!", "hello"), (5, 6, String::new()));
+        assert_eq!(byte_diff("abc", "aXc"), (1, 2, "X".to_string()));
+        assert_eq!(byte_diff("", "new"), (0, 0, "new".to_string()));
+        assert_eq!(byte_diff("same", "same"), (4, 4, String::new()));
+    }
+
+    #[test]
+    fn bracket_matching_handles_nesting_and_both_sides() {
+        let chars: Vec<char> = "fn f(x) { (a) }".chars().collect();
+        // '(' at index 4 matches ')' at 6, from either side of the caret.
+        assert_eq!(matching_bracket(&chars, 5), Some((4, 6)));
+        assert_eq!(matching_bracket(&chars, 6), Some((4, 6)));
+        // '(' at 10 matches ')' at 12; '{' at 8 matches the final '}'.
+        assert_eq!(matching_bracket(&chars, 11), Some((10, 12)));
+        assert_eq!(matching_bracket(&chars, 9), Some((8, chars.len() - 1)));
+        assert_eq!(matching_bracket(&chars, 0), None);
+        let unbalanced: Vec<char> = "(".chars().collect();
+        assert_eq!(matching_bracket(&unbalanced, 1), None);
+    }
+
+    #[test]
+    fn line_segments_split_on_span_boundaries() {
+        let theme = Theme::dark();
+        let spans = vec![
+            HighlightSpan::new(0, 3, "keyword"),
+            HighlightSpan::new(4, 8, "string"),
+        ];
+        let segments = line_segments("let \"hi\"", 0, &spans, &theme);
+        let texts: Vec<&str> = segments.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(texts, ["let", " ", "\"hi\""]);
+        assert_ne!(segments[0].1, segments[2].1);
+    }
+
+    #[test]
+    fn trailing_edits_skip_clean_lines() {
+        let editor = Editor::from_text("a  \nb\t\nc\n");
+        let edits = trailing_whitespace_edits(&editor);
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].0, 1..3);
+        assert_eq!(edits[1].0, 5..6);
+    }
+
+    #[test]
+    fn touched_lines_excludes_line_start_endings() {
+        let mut editor = Editor::from_text("one\ntwo\nthree\n");
+        // Select "one\n" (0..4): ends at line 1 start, touches only line 0.
+        editor.set_selection(Selection::new(0, 4));
+        assert_eq!(touched_lines(&editor), [0]);
+        editor.set_selection(Selection::new(0, 6));
+        assert_eq!(touched_lines(&editor), [0, 1]);
+    }
+
+    #[test]
+    fn byte_at_x_uses_glyph_midpoints() {
+        let bounds = vec![
+            GlyphBound {
+                start_byte: 0,
+                end_byte: 1,
+                x: 0.0,
+                w: 10.0,
+            },
+            GlyphBound {
+                start_byte: 1,
+                end_byte: 2,
+                x: 10.0,
+                w: 10.0,
+            },
+            GlyphBound {
+                start_byte: 2,
+                end_byte: 3,
+                x: 20.0,
+                w: 10.0,
+            },
+        ];
+        assert_eq!(byte_at_x(&bounds, -5.0, 3), 0);
+        assert_eq!(byte_at_x(&bounds, 4.0, 3), 0);
+        assert_eq!(byte_at_x(&bounds, 6.0, 3), 1);
+        assert_eq!(byte_at_x(&bounds, 24.0, 3), 2);
+        assert_eq!(byte_at_x(&bounds, 99.0, 3), 3);
+        assert_eq!(byte_at_x(&[], 10.0, 0), 0);
+    }
+
+    #[test]
+    fn save_outcome_notice_covers_saved_cancelled_and_failed() {
+        assert_eq!(
+            save_outcome_notice(&SaveOutcome::Saved(PathBuf::from("/tmp/notes.rs"))),
+            "Saved notes.rs"
+        );
+        assert_eq!(
+            save_outcome_notice(&SaveOutcome::Cancelled),
+            "Save cancelled"
+        );
+        assert_eq!(
+            save_outcome_notice(&SaveOutcome::Failed(
+                PathBuf::from("/tmp/notes.rs"),
+                "Permission denied (os error 13)".to_string(),
+            )),
+            "Could not save notes.rs: Permission denied (os error 13)"
+        );
+        // A path with no file name falls back to the whole path.
+        assert_eq!(save_display_name(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn child_window_env_and_args() {
+        assert!(!is_child_window_env(None));
+        assert!(is_child_window_env(Some(std::ffi::OsStr::new("1"))));
+        assert!(is_child_window_env(Some(std::ffi::OsStr::new(""))));
+
+        assert!(child_window_args(None).is_empty());
+        let args = child_window_args(Some(Path::new("/tmp/data dir")));
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsString::from("--config-dir"),
+                std::ffi::OsString::from("/tmp/data dir"),
+            ]
+        );
+    }
+
+    #[test]
+    fn menu_action_for_id_covers_every_command_menu_item() {
+        // Every id menu_action_for_id handles must dispatch an
+        // action; the clipboard/quit ids are handled in
+        // dispatch_menu_event itself and return None here.
+        for (id, action) in [
+            (MENU_NEW_TAB, CommandAction::NewTab),
+            (MENU_NEW_WINDOW, CommandAction::NewWindow),
+            (MENU_SAVE_AS, CommandAction::SaveAs),
+            ("menu.save", CommandAction::Save),
+            ("menu.close_tab", CommandAction::CloseTab),
+            ("menu.undo", CommandAction::Undo),
+            ("menu.redo", CommandAction::Redo),
+            ("menu.find", CommandAction::Find),
+            ("menu.find_in_files", CommandAction::FindInFiles),
+            ("menu.toggle_sidebar", CommandAction::ToggleSidebar),
+            ("menu.toggle_split", CommandAction::ToggleSplit),
+            ("menu.goto_anything", CommandAction::GotoAnything),
+            ("menu.python_console", CommandAction::PythonConsole),
+        ] {
+            assert_eq!(menu_action_for_id(id), Some(action), "{id}");
+        }
+        for id in [
+            "menu.cut",
+            "menu.copy",
+            "menu.paste",
+            "menu.quit",
+            "menu.nope",
+            "",
+        ] {
+            assert_eq!(menu_action_for_id(id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn status_language_rect_follows_the_status_prefix() {
+        // "Ln 12, Col 3    " is 16 chars at 8px from pad 4: x = 132.
+        let (x, y, w, h) = status_language_rect(4.0, 8.0, "Ln 12, Col 3    ", "Rust", 700.0, 20.0);
+        assert_eq!((x, y, w, h), (132.0, 700.0, 34.0, 20.0));
+    }
+}
