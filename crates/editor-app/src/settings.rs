@@ -52,6 +52,8 @@ pub struct Settings {
     /// the JSON file), matched by language display name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub syntax_settings: Vec<editor_ui::SyntaxIndentSetting>,
+    /// Render whitespace markers (dots/arrows/return glyphs).
+    pub show_whitespaces: bool,
 }
 
 fn default_font_family() -> String {
@@ -78,6 +80,7 @@ impl Default for Settings {
             translate_tabs_to_spaces: true,
             detect_indentation: true,
             syntax_settings: Vec::new(),
+            show_whitespaces: false,
         }
     }
 }
@@ -147,6 +150,7 @@ impl Settings {
                 .iter()
                 .filter_map(editor_ui::SyntaxIndentSetting::sanitized)
                 .collect(),
+            show_whitespaces: self.show_whitespaces,
         }
     }
 
@@ -190,6 +194,7 @@ mod tests {
             translate_tabs_to_spaces: true,
             detect_indentation: true,
             syntax_settings: Vec::new(),
+            show_whitespaces: false,
         };
         settings.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), settings);
@@ -223,6 +228,7 @@ mod tests {
                 translate_tabs_to_spaces: true,
                 detect_indentation: true,
                 syntax_settings: Vec::new(),
+                show_whitespaces: false,
             };
             assert_eq!(settings.sanitized().theme, name);
         }
@@ -235,6 +241,7 @@ mod tests {
             translate_tabs_to_spaces: false,
             detect_indentation: false,
             syntax_settings: Vec::new(),
+            show_whitespaces: false,
         };
         assert_eq!(blank.sanitized().font_family, DEFAULT_FONT_FAMILY);
         assert_eq!(blank.sanitized().theme, DEFAULT_THEME);
@@ -245,7 +252,7 @@ mod tests {
         let dir = temp_dir("indent");
         std::fs::write(
             Settings::path_in(&dir),
-            r#"{"tab_size": 2, "translate_tabs_to_spaces": false, "detect_indentation": false,
+            r#"{"tab_size": 2, "translate_tabs_to_spaces": false, "detect_indentation": false, "show_whitespaces": true,
                 "syntax_settings": [{"language": "python", "tab_size": 4},
                                      {"language": "  ", "tab_size": 8}]}"#,
         )
@@ -258,6 +265,7 @@ mod tests {
         assert_eq!(loaded.syntax_settings[0].language, "python");
         assert_eq!(loaded.syntax_settings[0].tab_size, Some(4));
         assert_eq!(loaded.syntax_settings[0].translate_tabs_to_spaces, None);
+        assert!(loaded.show_whitespaces);
 
         // Out-of-range global tab size falls back to the default.
         std::fs::write(Settings::path_in(&dir), r#"{"tab_size": 99}"#).unwrap();

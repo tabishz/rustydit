@@ -11,7 +11,7 @@
 //! `logical` (logical points are multiplied by the window scale
 //! factor by the caller).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::overlay::{KeyChord, KeyKind};
@@ -248,6 +248,8 @@ pub struct SidebarEntry {
     /// Indent level (0 = top level under the workspace root).
     pub depth: usize,
     pub is_dir: bool,
+    /// Directory has children (shows an expand/collapse chevron).
+    pub has_children: bool,
 }
 
 /// Flattened tree node used while building [`SidebarEntry`] rows.
@@ -334,6 +336,7 @@ pub fn build_sidebar_entries(
                 name: name.clone(),
                 depth,
                 is_dir: node.is_dir,
+                has_children: !node.children.is_empty(),
             });
             if node.is_dir {
                 flatten(&node.children, depth + 1, cap, out);
@@ -373,10 +376,12 @@ pub fn collect_listing(root: &Path, cap: usize) -> Vec<(PathBuf, bool)> {
 }
 
 /// Sidebar open/scroll state (scroll in physical px).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SidebarState {
     open: bool,
     scroll_y: f32,
+    /// Collapsed directory paths (their descendants are hidden).
+    collapsed: BTreeSet<PathBuf>,
 }
 
 impl Default for SidebarState {
@@ -390,7 +395,36 @@ impl SidebarState {
         Self {
             open: false,
             scroll_y: 0.0,
+            collapsed: BTreeSet::new(),
         }
+    }
+
+    /// Toggles a directory between expanded and collapsed.
+    pub fn toggle_collapsed(&mut self, path: &Path) {
+        if !self.collapsed.remove(path) {
+            self.collapsed.insert(path.to_path_buf());
+        }
+    }
+
+    /// Whether `path` is a collapsed directory.
+    pub fn is_collapsed(&self, path: &Path) -> bool {
+        self.collapsed.contains(path)
+    }
+
+    /// Whether `entry` is hidden because a proper ancestor
+    /// directory is collapsed (a collapsed dir itself stays
+    /// visible).
+    pub fn is_hidden(&self, entry: &SidebarEntry) -> bool {
+        entry
+            .path
+            .ancestors()
+            .skip(1)
+            .any(|a| self.collapsed.contains(a))
+    }
+
+    /// Number of entries not hidden by collapsed ancestors.
+    pub fn visible_count(&self, entries: &[SidebarEntry]) -> usize {
+        entries.iter().filter(|e| !self.is_hidden(e)).count()
     }
 
     pub fn is_open(&self) -> bool {
@@ -770,6 +804,38 @@ mod tests {
         let buffer = editor_core::Buffer::from_text("ab\n\ncdef\n");
         // ropey: trailing newline yields a final empty line.
         assert_eq!(line_char_lens(&buffer), vec![2, 0, 4, 0]);
+    }
+
+    #[test]
+    fn sidebar_collapse_hides_descendants_only() {
+        let root = temp_root("collapse");
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        std::fs::write(root.join("src/nested/deep.txt"), "x").unwrap();
+        std::fs::write(root.join("top.txt"), "t").unwrap();
+        let listing = collect_listing(&root, 1000);
+        let entries = build_sidebar_entries(&root, &listing, MAX_SIDEBAR_ENTRIES);
+        let mut state = SidebarState::new();
+        assert_eq!(state.visible_count(&entries), entries.len());
+        // has_children flags: src has children, main.rs does not.
+        let src = entries.iter().find(|e| e.name == "src").unwrap();
+        assert!(src.has_children);
+        let main = entries.iter().find(|e| e.name == "main.rs").unwrap();
+        assert!(!main.has_children);
+
+        state.toggle_collapsed(&root.join("src"));
+        assert!(state.is_collapsed(&root.join("src")));
+        // src itself stays visible; main.rs/deep.txt hide; top.txt stays.
+        let visible: Vec<&str> = entries
+            .iter()
+            .filter(|e| !state.is_hidden(e))
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(visible, vec!["src", "top.txt"]);
+        assert_eq!(state.visible_count(&entries), 2);
+
+        state.toggle_collapsed(&root.join("src"));
+        assert_eq!(state.visible_count(&entries), entries.len());
     }
 
     // -- Sidebar tree ---------------------------------------------------

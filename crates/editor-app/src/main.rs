@@ -82,6 +82,7 @@ fn main() -> ExitCode {
         translate_tabs_to_spaces: settings.translate_tabs_to_spaces,
         detect_indentation: settings.detect_indentation,
         syntax_indent: settings.syntax_settings.clone(),
+        show_whitespaces: settings.show_whitespaces,
         data_dir: data_dir.clone(),
         recent_files,
         // Cmd+N in an existing window spawns this process with

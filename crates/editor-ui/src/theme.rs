@@ -861,6 +861,7 @@ pub fn settings_json_with_prefs(
     font_family: &str,
     tab_size: u32,
     translate_tabs_to_spaces: bool,
+    show_whitespaces: bool,
 ) -> String {
     let mut object = settings_object(existing);
     object.insert(
@@ -888,6 +889,10 @@ pub fn settings_json_with_prefs(
         "translate_tabs_to_spaces".to_string(),
         serde_json::Value::from(translate_tabs_to_spaces),
     );
+    object.insert(
+        "show_whitespaces".to_string(),
+        serde_json::Value::from(show_whitespaces),
+    );
     settings_text(object)
 }
 
@@ -906,6 +911,7 @@ pub fn persist_settings(
     font_family: &str,
     tab_size: u32,
     translate_tabs_to_spaces: bool,
+    show_whitespaces: bool,
 ) -> Result<(), String> {
     std::fs::create_dir_all(data_dir)
         .map_err(|err| format!("could not create {}: {err}", data_dir.display()))?;
@@ -918,6 +924,7 @@ pub fn persist_settings(
         font_family,
         tab_size,
         translate_tabs_to_spaces,
+        show_whitespaces,
     );
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text)

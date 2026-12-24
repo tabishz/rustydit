@@ -30,6 +30,7 @@ pub mod chordguard;
 pub mod column;
 pub mod commands;
 pub mod completion;
+pub mod encoding;
 pub mod findfiles;
 pub mod gitstatus;
 pub mod goto;
@@ -147,6 +148,8 @@ pub struct UiOptions {
     pub detect_indentation: bool,
     /// Per-language indentation overrides (`syntax_settings`).
     pub syntax_indent: Vec<SyntaxIndentSetting>,
+    /// Render whitespace markers (dots/arrows/return glyphs).
+    pub show_whitespaces: bool,
     /// Per-user data directory (`settings.json` lives in the shell;
     /// `keybindings.json`, `session.json`, and `themes/` are read
     /// from here). `None` disables file-backed customisation and
@@ -174,6 +177,7 @@ impl Default for UiOptions {
             translate_tabs_to_spaces: true,
             detect_indentation: true,
             syntax_indent: Vec::new(),
+            show_whitespaces: false,
             data_dir: None,
             recent_files: Vec::new(),
             child_window: false,
@@ -212,6 +216,7 @@ impl UiOptions {
                 .iter()
                 .filter_map(SyntaxIndentSetting::sanitized)
                 .collect(),
+            show_whitespaces: self.show_whitespaces,
             data_dir: self.data_dir.clone(),
             recent_files: self.recent_files.clone(),
             child_window: self.child_window,
@@ -290,6 +295,7 @@ mod tests {
             tab_size: 0,
             translate_tabs_to_spaces: false,
             detect_indentation: false,
+            show_whitespaces: true,
             syntax_indent: vec![
                 SyntaxIndentSetting {
                     language: "  python ".to_string(),
@@ -323,6 +329,7 @@ mod tests {
             translate_tabs_to_spaces: false,
             detect_indentation: true,
             syntax_indent: Vec::new(),
+            show_whitespaces: false,
             data_dir: None,
             recent_files: Vec::new(),
             child_window: true,
@@ -330,6 +337,8 @@ mod tests {
         .sanitized();
         assert_eq!(ok.font_family, "SF Mono");
         assert_eq!(ok.tab_size, 2);
+        assert!(!ok.show_whitespaces);
+        assert!(bad.show_whitespaces);
         assert!(!ok.translate_tabs_to_spaces);
         assert_eq!(ok.theme, "auto");
         assert_eq!(ok.font_size, 20.0);

@@ -13,7 +13,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use cosmic_text::{
-    Attrs, Buffer, Color, Family, FontSystem, Metrics, PhysicalGlyph, Renderer, Shaping,
+    Attrs, Buffer, Color, Family, FontSystem, Metrics, PhysicalGlyph, Renderer, Shaping, Style,
     SwashCache, SwashContent, Wrap,
 };
 use editor_core::{CommentTokens, Editor, Movement, Selection, SelectionSet};
@@ -103,6 +103,14 @@ struct Tab {
     path: Option<PathBuf>,
     editor: Editor,
     language: LanguageId,
+    /// Encoding used when saving this tab (UTF-8 unless the
+    /// file's BOM said otherwise or the user picked another in
+    /// the status-bar Encoding picker).
+    encoding: crate::encoding::Encoding,
+    /// Preview tab (VS Code style): shown italic and replaced
+    /// by the next sidebar single-click open; promoted to a
+    /// permanent tab on a second click, double-click, or edit.
+    preview: bool,
     parsed: Option<ParsedDocument>,
     spans: Vec<HighlightSpan>,
     /// Misspellings from the last spellcheck pass (empty when
@@ -116,20 +124,22 @@ impl Tab {
         let language = path
             .as_deref()
             .map_or(LanguageId::PlainText, LanguageId::from_path);
-        let text = match &path {
+        let (text, encoding) = match &path {
             Some(p) => match std::fs::read(p) {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Ok(bytes) => crate::encoding::Encoding::decode_auto(&bytes),
                 Err(e) => {
                     eprintln!("editor-ui: could not open {}: {e}", p.display());
-                    String::new()
+                    (String::new(), crate::encoding::Encoding::Utf8)
                 }
             },
-            None => String::new(),
+            None => (String::new(), crate::encoding::Encoding::Utf8),
         };
         Self {
             path,
+            preview: false,
             editor: Editor::from_text(&text),
             language,
+            encoding,
             parsed: None,
             spans: Vec::new(),
             spell_misspellings: Vec::new(),
@@ -145,12 +155,12 @@ impl Tab {
             .path
             .as_deref()
             .map_or(LanguageId::PlainText, LanguageId::from_path);
-        let disk_text = match &saved.path {
+        let (disk_text, encoding) = match &saved.path {
             Some(p) => match std::fs::read(p) {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Err(_) => String::new(),
+                Ok(bytes) => crate::encoding::Encoding::decode_auto(&bytes),
+                Err(_) => (String::new(), crate::encoding::Encoding::Utf8),
             },
-            None => String::new(),
+            None => (String::new(), crate::encoding::Encoding::Utf8),
         };
         let mut editor = Editor::from_text(&disk_text);
         if let Some(contents) = &saved.contents {
@@ -162,8 +172,10 @@ impl Tab {
         editor.set_selection(Selection::caret(saved.caret));
         Self {
             path: saved.path.clone(),
+            preview: false,
             editor,
             language,
+            encoding,
             parsed: None,
             spans: Vec::new(),
             spell_misspellings: Vec::new(),
@@ -842,6 +854,8 @@ struct App {
     detect_indentation: bool,
     /// Per-language indentation overrides (`syntax_settings`).
     syntax_indent: Vec<crate::SyntaxIndentSetting>,
+    /// Render whitespace markers over the text.
+    show_whitespaces: bool,
     /// Whether the preferences panel (`Cmd+,`) is open.
     prefs_open: bool,
     /// Preferences panel state (focused row + list positions).
@@ -879,6 +893,18 @@ struct App {
     /// `(x, y, w, h)` physical px; clicking it opens the language
     /// picker. `None` in Zen / before the first frame.
     status_language_rect: Option<(f32, f32, f32, f32)>,
+    /// Hitbox of the `git:<branch>` status segment; clicking
+    /// it opens the branch picker.
+    status_branch_rect: Option<(f32, f32, f32, f32)>,
+    /// Hitbox of the encoding label segment in the status
+    /// bar; clicking it opens the Encoding picker.
+    status_encoding_rect: Option<(f32, f32, f32, f32)>,
+    /// Fractional mouse-wheel carry for picker scrolling
+    /// (trackpad pixel deltas smaller than one row).
+    picker_wheel_acc: f32,
+    /// Cached local branch names for the branch picker
+    /// (refreshed with git status / on picker open).
+    git_branches: Vec<String>,
     text_top: f32,
     text_height: f32,
     origin_x: f32,
@@ -1287,6 +1313,7 @@ impl App {
             translate_tabs_to_spaces: options.translate_tabs_to_spaces,
             detect_indentation: options.detect_indentation,
             syntax_indent: options.syntax_indent.clone(),
+            show_whitespaces: options.show_whitespaces,
             prefs_open: false,
             prefs: crate::prefs::PrefsState::new(0, 0),
             prefs_theme_choices: Vec::new(),
@@ -1313,6 +1340,10 @@ impl App {
             line_infos: Vec::new(),
             tab_rects: Vec::new(),
             status_language_rect: None,
+            status_branch_rect: None,
+            status_encoding_rect: None,
+            picker_wheel_acc: 0.0,
+            git_branches: Vec::new(),
             text_top: 0.0,
             text_height: 0.0,
             origin_x: 0.0,
@@ -1745,6 +1776,8 @@ impl App {
         };
         if changed {
             let idx = self.active.min(self.tabs.len() - 1);
+            // Editing a preview tab makes it permanent.
+            self.tabs[idx].preview = false;
             let new_text = new_text.as_deref().unwrap_or("");
             let App { tabs, syntax, .. } = &mut *self;
             tabs[idx].sync_syntax_text(syntax, new_text, &old_text);
@@ -2081,6 +2114,28 @@ impl App {
         }
         let rows = self.picker.items().len().clamp(1, PICKER_RENDERED) as f32;
         self.line_height() * (1.0 + rows)
+    }
+
+    /// Whether the open picker anchors above the status bar
+    /// (status-bar-originated: Language) instead of below the
+    /// tab bar.
+    fn picker_at_bottom(&self) -> bool {
+        self.picker.is_open()
+            && matches!(
+                self.picker.kind(),
+                PickerKind::Language | PickerKind::GitBranch | PickerKind::Encoding
+            )
+    }
+
+    /// Vertical space the picker reserves at the TOP of the
+    /// text area (zero when bottom-anchored: it overlays the
+    /// lowest text lines instead of pushing them down).
+    fn picker_top_reserved(&self) -> f32 {
+        if self.picker_at_bottom() {
+            0.0
+        } else {
+            self.picker_height()
+        }
     }
 
     /// Opens Goto Anything (`Cmd+P`; `preset` is `":"` for goto-line
@@ -2608,6 +2663,30 @@ impl App {
                     .collect();
                 crate::goto::filter_picker_items(items, &query)
             }
+            PickerKind::GitBranch => {
+                let query = self.picker.text().to_string();
+                let current = self.git_info.branch.clone();
+                let mut items = crate::goto::filter_picker_items(
+                    crate::goto::git_branch_items(&self.git_branches, current.as_deref(), ""),
+                    &query,
+                );
+                // Typing a new name offers creating it directly.
+                let q = query.trim();
+                if !q.is_empty() && !self.git_branches.iter().any(|b| b == q) {
+                    items.push(PickerItem::GitBranchCreate {
+                        name: q.to_string(),
+                    });
+                }
+                items
+            }
+            PickerKind::Encoding => {
+                let query = self.picker.text().to_string();
+                let current = self.active_tab().encoding;
+                crate::goto::filter_picker_items(
+                    crate::goto::encoding_picker_items(current),
+                    &query,
+                )
+            }
             // Fixed-result picker: keep the items App set once
             // (input edits do not rebuild definitions/references).
             PickerKind::Intel => self.picker.items().to_vec(),
@@ -2706,6 +2785,11 @@ impl App {
                 name, theme_name, ..
             } => {
                 self.apply_theme_setting(&theme_name, &name);
+            }
+            PickerItem::GitBranch { name, .. } => self.switch_to_branch(&name, false),
+            PickerItem::GitBranchCreate { name } => self.switch_to_branch(&name, true),
+            PickerItem::Encoding { encoding, .. } => {
+                self.set_active_encoding(encoding);
             }
         }
         self.needs_redraw = true;
@@ -2877,6 +2961,16 @@ impl App {
                 let base = self.base_font_size;
                 self.set_font_size(base);
                 self.persist_all_settings();
+            }
+            CommandAction::ToggleWhitespace => {
+                self.show_whitespaces = !self.show_whitespaces;
+                self.persist_all_settings();
+                self.notice = Some(if self.show_whitespaces {
+                    "Whitespace visible".to_string()
+                } else {
+                    "Whitespace hidden".to_string()
+                });
+                self.needs_redraw = true;
             }
             CommandAction::JoinLines => {
                 self.edit_active(|e| e.join_lines());
@@ -3605,6 +3699,43 @@ impl App {
         }
     }
 
+    /// Opens the git branch picker (current branch first) at
+    /// the bottom of the window, above the status bar.
+    fn open_git_branch_picker(&mut self) {
+        let Some(root) = self.workspace_root.clone() else {
+            return;
+        };
+        self.git_branches = crate::gitstatus::list_branches(&root);
+        let current = self.git_info.branch.clone();
+        self.picker.open_git_branch();
+        self.picker.set_items(crate::goto::git_branch_items(
+            &self.git_branches,
+            current.as_deref(),
+            "",
+        ));
+        self.needs_redraw = true;
+    }
+
+    /// Switches (or creates + switches) git branch via the CLI,
+    /// then refreshes branch/status state. Failures (dirty tree
+    /// conflicts, invalid names) surface in the status notice.
+    fn switch_to_branch(&mut self, name: &str, create: bool) {
+        let Some(root) = self.workspace_root.clone() else {
+            return;
+        };
+        match crate::gitstatus::switch_branch(&root, name, create) {
+            Ok(branch) => {
+                self.notice = Some(format!("Switched to branch '{branch}'"));
+                self.git_branches = crate::gitstatus::list_branches(&root);
+                self.refresh_git();
+            }
+            Err(e) => {
+                self.notice = Some(format!("git switch failed: {e}"));
+            }
+        }
+        self.needs_redraw = true;
+    }
+
     /// Refreshes git branch + sidebar statuses synchronously via
     /// the system git CLI (fast and bounded; see `gitstatus`
     /// module docs). Called on sidebar open and tab switch;
@@ -3614,6 +3745,7 @@ impl App {
             return;
         };
         self.git_info = query_git(&root);
+        self.git_branches = crate::gitstatus::list_branches(&root);
         self.git_canonical = self
             .git_info
             .statuses
@@ -3799,16 +3931,46 @@ impl App {
 
     /// Opens `path` as a new tab, or switches to its existing tab
     /// (path equality, then canonical equality).
+    /// Opens `path` as a permanent tab (double-click in the
+    /// sidebar): promotes an existing preview, else opens via
+    /// [`Self::open_or_switch`].
+    fn open_permanent(&mut self, path: &Path) {
+        if let Some(idx) = self.find_tab_for_path(path) {
+            self.tabs[idx].preview = false;
+            self.switch_tab(idx);
+        } else {
+            self.open_or_switch(path);
+        }
+    }
+
+    /// Opens `path` as a preview tab (sidebar single-click, VS
+    /// Code style): activates it if already open, replaces the
+    /// existing clean preview tab's file in place, or appends a
+    /// new preview tab.
+    fn open_preview(&mut self, path: &Path) {
+        if let Some(idx) = self.find_tab_for_path(path) {
+            self.switch_tab(idx);
+            return;
+        }
+        if let Some(idx) = self
+            .tabs
+            .iter()
+            .position(|t| t.preview && !t.editor.is_dirty())
+        {
+            self.tabs[idx] = Tab::new(Some(path.to_path_buf()));
+            self.tabs[idx].preview = true;
+            self.switch_tab(idx);
+            let App { tabs, syntax, .. } = &mut *self;
+            tabs[idx].sync_syntax(syntax, "");
+            return;
+        }
+        self.open_or_switch(path);
+        let idx = self.active.min(self.tabs.len() - 1);
+        self.tabs[idx].preview = true;
+    }
+
     fn open_or_switch(&mut self, path: &Path) {
-        let canonical = std::fs::canonicalize(path).ok();
-        let existing = self.tabs.iter().position(|t| match &t.path {
-            Some(p) => {
-                p == path
-                    || (canonical.is_some()
-                        && std::fs::canonicalize(p).ok().as_ref() == canonical.as_ref())
-            }
-            None => false,
-        });
+        let existing = self.find_tab_for_path(path);
         if let Some(idx) = existing {
             self.switch_tab(idx);
             return;
@@ -3863,7 +4025,7 @@ impl App {
         let viewport = (height as f32
             - TAB_BAR_H * self.scale as f32
             - self.find_bar_height()
-            - self.picker_height()
+            - self.picker_top_reserved()
             - self.find_files_height()
             - self.python_console_height()
             - line_h)
@@ -4332,15 +4494,21 @@ impl App {
 
     /// Opens a file via the native picker (File > Open… /
     /// `Cmd+O` / palette), switching to its tab when already
-    /// open. Picker is window-parented so it opens foreground.
+    /// open. Selecting a folder instead adopts it as the
+    /// workspace (like Open Folder). Picker is window-parented
+    /// so it opens foreground.
     fn open_file_dialog(&mut self) {
         self.focus_window();
         let mut dialog = rfd::FileDialog::new().set_title("Open File");
         if let Some(window) = &self.window {
             dialog = dialog.set_parent(window.as_ref());
         }
-        if let Some(path) = dialog.pick_file() {
-            self.open_or_switch(&path);
+        if let Some(path) = dialog.pick_file_or_folder() {
+            if path.is_dir() {
+                self.open_workspace_folder(path);
+            } else {
+                self.open_or_switch(&path);
+            }
         }
     }
 
@@ -4409,7 +4577,8 @@ impl App {
             self.edit_active(|e| e.apply_edits(edits, None));
         }
         let text = self.active_tab().editor.text();
-        match std::fs::write(&path, &text) {
+        let bytes = self.active_tab().encoding.encode(&text);
+        match std::fs::write(&path, &bytes) {
             Ok(()) => {
                 // Incremental index: re-parse this file on the
                 // worker from the just-saved buffer text.
@@ -4475,7 +4644,8 @@ impl App {
             self.tabs[idx].editor.apply_edits(edits, None);
         }
         let text = self.tabs[idx].editor.text();
-        let outcome = match std::fs::write(&path, &text) {
+        let bytes = self.tabs[idx].encoding.encode(&text);
+        let outcome = match std::fs::write(&path, &bytes) {
             Ok(()) => {
                 if let Some(handle) = &self.index {
                     handle.mark_dirty(&path, &text);
@@ -4585,6 +4755,35 @@ impl App {
     /// Opens the Select Language picker (status-bar language click /
     /// palette command): an Intel-kind fixed list of every language,
     /// pre-selected on the active tab's current language.
+    /// Opens the Encoding picker at the bottom of the window
+    /// (status-bar-originated, like Language).
+    fn open_encoding_picker(&mut self) {
+        self.snippet_session = None;
+        self.preedit = None;
+        self.drag_anchor = None;
+        self.find_bar.close();
+        self.find_files.close();
+        self.close_python_console();
+        self.chord_tracker.clear();
+        self.hover.hide();
+        self.completion.close();
+        let current = self.active_tab().encoding;
+        self.picker.open_encoding();
+        self.picker
+            .set_items(crate::goto::encoding_picker_items(current));
+        self.picker_wheel_acc = 0.0;
+        self.needs_redraw = true;
+    }
+
+    /// Applies an encoding choice to the active tab (used on
+    /// the next save; the buffer text itself is unaffected).
+    fn set_active_encoding(&mut self, encoding: crate::encoding::Encoding) {
+        let idx = self.active.min(self.tabs.len() - 1);
+        self.tabs[idx].encoding = encoding;
+        self.notice = Some(format!("Encoding: {}", encoding.label()));
+        self.needs_redraw = true;
+    }
+
     fn open_language_picker(&mut self) {
         self.snippet_session = None;
         self.preedit = None;
@@ -4687,6 +4886,7 @@ impl App {
                 &self.font_family,
                 self.tab_size,
                 self.translate_tabs_to_spaces,
+                self.show_whitespaces,
             )
             .err(),
             None => None,
@@ -4714,6 +4914,7 @@ impl App {
             &self.font_family,
             self.tab_size,
             self.translate_tabs_to_spaces,
+            self.show_whitespaces,
         ) {
             self.notice = Some(format!("Settings not saved: {err}"));
         }
@@ -4839,6 +5040,9 @@ impl App {
             PrefRow::Indentation => {
                 self.translate_tabs_to_spaces = delta > 0;
             }
+            PrefRow::Whitespace => {
+                self.show_whitespaces = delta > 0;
+            }
         }
         self.persist_all_settings();
         self.needs_redraw = true;
@@ -4888,9 +5092,15 @@ impl App {
             KeyKind::ArrowLeft => self.apply_pref_delta(-1),
             KeyKind::ArrowRight => self.apply_pref_delta(1),
             KeyKind::Enter => {
-                if self.prefs.row == crate::prefs::PrefRow::Indentation {
-                    // Enter toggles Spaces/Tabs on this row.
-                    self.translate_tabs_to_spaces = !self.translate_tabs_to_spaces;
+                if self.prefs.row == crate::prefs::PrefRow::Indentation
+                    || self.prefs.row == crate::prefs::PrefRow::Whitespace
+                {
+                    // Enter toggles the boolean on these rows.
+                    if self.prefs.row == crate::prefs::PrefRow::Indentation {
+                        self.translate_tabs_to_spaces = !self.translate_tabs_to_spaces;
+                    } else {
+                        self.show_whitespaces = !self.show_whitespaces;
+                    }
                     self.persist_all_settings();
                     self.needs_redraw = true;
                 } else {
@@ -5192,6 +5402,11 @@ impl App {
         } else {
             "Tabs".to_string()
         };
+        let ws_value = if self.show_whitespaces {
+            "Visible"
+        } else {
+            "Hidden"
+        };
         let default_attrs = self.default_attrs();
         let fg = Color::rgb(
             theme.foreground[0],
@@ -5308,6 +5523,7 @@ impl App {
                         crate::prefs::PrefRow::FontFamily => font_value.as_str(),
                         crate::prefs::PrefRow::TabSize => tab_value.as_str(),
                         crate::prefs::PrefRow::Indentation => indent_value.as_str(),
+                        crate::prefs::PrefRow::Whitespace => ws_value,
                         crate::prefs::PrefRow::FontSize => size_value.as_str(),
                     }
                 );
@@ -5670,6 +5886,8 @@ impl App {
             PickerKind::Language => "Language:",
             PickerKind::Theme => "Theme:",
             PickerKind::Snippet => "Snippet:",
+            PickerKind::GitBranch => "Branch:",
+            PickerKind::Encoding => "Encoding:",
         };
         let prompt_w = prompt.chars().count() as f32 * cw + pad * 0.5;
         draw_segments(
@@ -5715,6 +5933,8 @@ impl App {
                 PickerKind::Language => "type to filter languages",
                 PickerKind::Theme => "type to filter themes",
                 PickerKind::Snippet => "type to filter snippets",
+                PickerKind::GitBranch => "type to filter, or name a new branch",
+                PickerKind::Encoding => "type to filter encodings",
             },
         );
         let hint = "↑↓ navigate  Enter open  Esc close";
@@ -6645,6 +6865,67 @@ impl App {
                 y_top,
             );
 
+            // Whitespace markers (when enabled): a dot per
+            // space (runs batched into one shaping call), an
+            // arrow per tab, and a return glyph at the line
+            // ending — positioned from the laid-out glyph
+            // bounds so they track shaping exactly.
+            if self.show_whitespaces {
+                let marker_color = Color::rgb(
+                    theme.gutter_foreground[0],
+                    theme.gutter_foreground[1],
+                    theme.gutter_foreground[2],
+                );
+                let mut runs: Vec<(f32, String)> = Vec::new();
+                let mut prev_was_space = false;
+                for glyph in &bounds {
+                    let Some(ch) = display_text
+                        .get(glyph.start_byte..)
+                        .and_then(|s| s.chars().next())
+                    else {
+                        prev_was_space = false;
+                        continue;
+                    };
+                    match ch {
+                        ' ' => {
+                            if prev_was_space {
+                                if let Some((_, text)) = runs.last_mut() {
+                                    text.push('·');
+                                }
+                            } else {
+                                runs.push((origin_x + glyph.x, "·".to_string()));
+                            }
+                            prev_was_space = true;
+                        }
+                        '\t' => {
+                            runs.push((origin_x + glyph.x, "→".to_string()));
+                            prev_was_space = false;
+                        }
+                        _ => prev_was_space = false,
+                    }
+                }
+                if !buffer.line_ending(line_idx).is_empty() {
+                    let end_x = bounds.last().map_or(origin_x, |g| origin_x + g.x + g.w);
+                    runs.push((end_x, "↵".to_string()));
+                }
+                for (mx, text) in runs {
+                    draw_segments(
+                        &mut self.font_system,
+                        &mut self.swash,
+                        line_buffer,
+                        &mut self.atlas,
+                        quads,
+                        &[(text, marker_color)],
+                        &default_attrs,
+                        mx,
+                        y_top,
+                        (pane_right - mx - pad).max(line_h),
+                        line_h,
+                        None,
+                    );
+                }
+            }
+
             // Spellcheck underlines (dashed red segments under
             // misspelled words on this line).
             if self.spell_enabled {
@@ -6875,10 +7156,14 @@ impl App {
         }
         let active_path = self.tabs.get(self.active).and_then(|t| t.path.clone());
         let scroll = self.sidebar.scroll_y();
-        let first = self.sidebar.first_visible_row(line_h);
         let entries = self.sidebar_entries.clone();
-        for (idx, entry) in entries.iter().enumerate().skip(first) {
-            let y = sy + idx as f32 * line_h - scroll;
+        let mut row = 0usize;
+        for (idx, entry) in entries.iter().enumerate() {
+            if self.sidebar.is_hidden(entry) {
+                continue;
+            }
+            let y = sy + row as f32 * line_h - scroll;
+            row += 1;
             if y >= sy + sh {
                 break;
             }
@@ -6897,10 +7182,19 @@ impl App {
                 );
             }
             self.sidebar_rects.push((idx, sx, y, sw, line_h));
-            let label = if entry.is_dir {
-                format!("{}/", entry.name)
+            let chevron = if entry.is_dir && entry.has_children {
+                if self.sidebar.is_collapsed(&entry.path) {
+                    "▸ "
+                } else {
+                    "▾ "
+                }
             } else {
-                entry.name.clone()
+                "  "
+            };
+            let label = if entry.is_dir {
+                format!("{chevron}{}/", entry.name)
+            } else {
+                format!("{chevron}{}", entry.name)
             };
             // Git marker (files only): right-aligned status letter.
             let git_status = if entry.is_dir {
@@ -6974,7 +7268,7 @@ impl App {
         let status_h = if self.zen { 0.0 } else { status_h_full };
         let find_h = self.find_bar_height();
         let console_h = self.python_console_height();
-        let text_top = tab_h + find_h + self.picker_height() + self.find_files_height();
+        let text_top = tab_h + find_h + self.picker_top_reserved() + self.find_files_height();
         let text_height = (height - tab_h - status_h - console_h).max(line_h);
         self.text_top = text_top;
         self.text_height = text_height;
@@ -6986,7 +7280,7 @@ impl App {
         // a split divides the remaining area in half. With both
         // closed this is exactly the Phase 1 layout.
         let sidebar_w = self.sidebar_width_phys();
-        let sidebar_count = self.sidebar_entries.len();
+        let sidebar_count = self.sidebar.visible_count(&self.sidebar_entries);
         self.sidebar
             .clamp_scroll(text_height, line_h, sidebar_count.max(1));
         self.sidebar_rect = if sidebar_w > 0.0 {
@@ -7065,6 +7359,10 @@ impl App {
                         theme.gutter_foreground[2],
                     )
                 };
+                let mut tab_attrs = default_attrs.clone();
+                if t.preview {
+                    tab_attrs.style = Style::Italic;
+                }
                 draw_segments(
                     &mut self.font_system,
                     &mut self.swash,
@@ -7072,7 +7370,7 @@ impl App {
                     &mut self.atlas,
                     &mut quads,
                     &[(label, color)],
-                    &default_attrs,
+                    &tab_attrs,
                     x + pad * 0.8,
                     tab_y,
                     tab_w,
@@ -7192,9 +7490,9 @@ impl App {
         self.draw_sidebar(&mut quads, &mut line_buffer);
 
         // --- Status bar ----------------------------------------------
-        let (status_language, status_dirty) = {
+        let (status_language, status_encoding) = {
             let t = &self.tabs[self.active];
-            (t.language, t.editor.is_dirty())
+            (t.language, t.encoding)
         };
         let spell_status = if self.spell_enabled {
             if self.spell_dict.is_none() {
@@ -7208,20 +7506,17 @@ impl App {
         } else {
             String::new()
         };
+        let git_segment = match &self.git_info.branch {
+            Some(branch) => format!("    git:{branch}"),
+            None => String::new(),
+        };
         let status_prefix = format!("Ln {}, Col {}    ", focus_line + 1, focus_col + 1);
         let status = format!(
             "{}{}    {}{}{}{}",
             status_prefix,
             language_name(status_language),
-            if status_dirty {
-                "Unsaved changes"
-            } else {
-                "UTF-8"
-            },
-            match &self.git_info.branch {
-                Some(branch) => format!("    git:{branch}"),
-                None => String::new(),
-            },
+            status_encoding.label(),
+            git_segment,
             spell_status,
             match &self.notice {
                 Some(n) => format!("    {n}"),
@@ -7239,6 +7534,32 @@ impl App {
                 height - status_h,
                 status_h,
             ));
+            // Encoding hitbox: after the language name.
+            let before_encoding =
+                format!("{}{}    ", status_prefix, language_name(status_language));
+            self.status_encoding_rect = Some(status_language_rect(
+                pad,
+                self.char_width,
+                &before_encoding,
+                status_encoding.label(),
+                height - status_h,
+                status_h,
+            ));
+            // Branch hitbox: everything before the git segment
+            // is the prefix for the same rect helper.
+            self.status_branch_rect = if self.git_info.branch.is_some() {
+                let before_git = format!("{}{}", before_encoding, status_encoding.label());
+                Some(status_language_rect(
+                    pad,
+                    self.char_width,
+                    &before_git,
+                    &git_segment,
+                    height - status_h,
+                    status_h,
+                ))
+            } else {
+                None
+            };
             draw_segments(
                 &mut self.font_system,
                 &mut self.swash,
@@ -7255,24 +7576,33 @@ impl App {
             );
         } else {
             self.status_language_rect = None;
+            self.status_branch_rect = None;
+            self.status_encoding_rect = None;
         }
 
         // --- Find & replace bar (rows above the text area) ----------
         // Drawn last: its rects are disjoint from the text area, and
         // `tab` (borrowed above) is no longer live here.
         self.draw_find_bar(&mut quads, &mut line_buffer, width, tab_h);
-        self.draw_picker(&mut quads, &mut line_buffer, width, tab_h + find_h);
+        // Status-bar-originated pickers (Language) anchor above
+        // the status bar; the rest hang below the tab bar.
+        let picker_y0 = if self.picker_at_bottom() {
+            height - status_h - self.picker_height()
+        } else {
+            tab_h + find_h
+        };
+        self.draw_picker(&mut quads, &mut line_buffer, width, picker_y0);
         self.draw_find_files(
             &mut quads,
             &mut line_buffer,
             width,
-            tab_h + find_h + self.picker_height(),
+            tab_h + find_h + self.picker_top_reserved(),
         );
         self.draw_prefs(
             &mut quads,
             &mut line_buffer,
             width,
-            tab_h + find_h + self.picker_height(),
+            tab_h + find_h + self.picker_top_reserved(),
         );
         self.draw_hover(&mut quads, &mut line_buffer, width, height);
         self.draw_completion(&mut quads, &mut line_buffer, width, height);
@@ -7582,11 +7912,19 @@ impl App {
                 col = col.saturating_sub(inside_chars.min(pre_chars));
             }
         }
-        let content_len = self.tabs[tab_idx]
-            .editor
-            .buffer()
-            .line_content_range(info.line_idx)
-            .len();
+        // `infos` come from the last drawn frame and can be
+        // stale for a frame after a tab switch / layout change
+        // (e.g. a drag that starts before the redraw lands):
+        // the tab or its line may no longer exist. Bail out
+        // instead of indexing — `line_content_range` panics on
+        // an out-of-bounds line, and a panic inside winit's
+        // mouse callback aborts the process.
+        let tab = self.tabs.get(tab_idx)?;
+        let buffer = tab.editor.buffer();
+        if info.line_idx >= buffer.len_lines() {
+            return None;
+        }
+        let content_len = buffer.line_content_range(info.line_idx).len();
         Some(info.line_start_char + col.min(content_len))
     }
 
@@ -7732,6 +8070,26 @@ impl App {
         }
     }
 
+    /// Middle-click on a tab closes it (Chrome/VS Code style),
+    /// through the same dirty-confirmation path as the ×.
+    fn on_tab_middle_click(&mut self) {
+        if self.zen {
+            return;
+        }
+        let (x, y) = self.mouse_pos;
+        let tab_h = TAB_BAR_H * self.scale as f32;
+        if (y as f32) >= tab_h {
+            return;
+        }
+        for i in 0..self.tab_rects.len() {
+            let (tx, tw) = self.tab_rects[i];
+            if (x as f32) >= tx && (x as f32) < tx + tw {
+                self.close_tab(i);
+                return;
+            }
+        }
+    }
+
     fn on_mouse_down(&mut self, x: f64, y: f64) {
         // Any click ends a snippet field session.
         self.snippet_session = None;
@@ -7751,6 +8109,22 @@ impl App {
                 return;
             }
             self.completion.close();
+        }
+        // Picker hitboxes win over every other region: the
+        // bottom-anchored picker overlaps the sidebar and
+        // minimap x-ranges, and its labels start at the left
+        // edge. (Clicks missing every rect fall through to the
+        // usual routing below.)
+        if self.picker.is_open() {
+            let (xf, yf) = (x as f32, y as f32);
+            if self
+                .picker_rects
+                .iter()
+                .any(|(_, rx, ry, rw, rh)| xf >= *rx && xf < rx + rw && yf >= *ry && yf < ry + rh)
+            {
+                self.on_picker_mouse_down(x, y);
+                return;
+            }
         }
         self.chord_tracker.clear();
         self.drag_tab = None;
@@ -7785,8 +8159,26 @@ impl App {
                 return;
             }
         }
-        // Sidebar rows (file click opens in the focused pane;
-        // directory headers are inert).
+        // Status-bar git branch: opens the branch picker.
+        if let Some((bx, by, bw, bh)) = self.status_branch_rect {
+            let (xf, yf) = (x as f32, y as f32);
+            if xf >= bx && xf < bx + bw && yf >= by && yf < by + bh {
+                self.open_git_branch_picker();
+                return;
+            }
+        }
+        // Status-bar encoding label: opens the Encoding picker.
+        if let Some((ex, ey, ew, eh)) = self.status_encoding_rect {
+            let (xf, yf) = (x as f32, y as f32);
+            if xf >= ex && xf < ex + ew && yf >= ey && yf < ey + eh {
+                self.open_encoding_picker();
+                return;
+            }
+        }
+        // Sidebar rows: directories toggle collapse; files
+        // open as a preview on single click (clicking the
+        // preview again or double-clicking makes it
+        // permanent).
         if let Some((sx, sy, sw, sh)) = self.sidebar_rect {
             let (xf, yf) = (x as f32, y as f32);
             if xf >= sx && xf < sx + sw && yf >= sy && yf < sy + sh {
@@ -7799,8 +8191,27 @@ impl App {
                     .map(|(idx, _, _, _, _)| *idx);
                 if let Some(idx) = hit {
                     let entry = self.sidebar_entries.get(idx).cloned();
-                    if let Some(entry) = entry.filter(|e| !e.is_dir) {
-                        self.open_or_switch(&entry.path);
+                    if let Some(entry) = entry {
+                        let now = Instant::now();
+                        let is_double = self.last_click.is_some_and(|(t, lx, ly)| {
+                            lx == x
+                                && ly == y
+                                && now.duration_since(t) < std::time::Duration::from_millis(500)
+                        });
+                        self.last_click = Some((now, x, y));
+                        self.last_click_count = if is_double { 2 } else { 1 };
+                        if entry.is_dir {
+                            self.sidebar.toggle_collapsed(&entry.path);
+                        } else if is_double {
+                            self.open_permanent(&entry.path);
+                        } else if let Some(tidx) = self.find_tab_for_path(&entry.path) {
+                            if self.tabs[tidx].preview {
+                                self.tabs[tidx].preview = false;
+                            }
+                            self.switch_tab(tidx);
+                        } else {
+                            self.open_preview(&entry.path);
+                        }
                     }
                 }
                 self.needs_redraw = true;
@@ -7830,7 +8241,7 @@ impl App {
             self.on_ff_mouse_down(x, y);
             return;
         }
-        if self.picker.is_open() && (y as f32) < self.text_top {
+        if self.picker.is_open() && ((y as f32) < self.text_top || self.picker_at_bottom()) {
             self.on_picker_mouse_down(x, y);
             return;
         }
@@ -9304,6 +9715,9 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Middle && state == ElementState::Pressed {
+                    self.on_tab_middle_click();
+                }
                 if button == MouseButton::Left {
                     match state {
                         ElementState::Pressed => {
@@ -9334,12 +9748,29 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
                 };
                 let (mx, my) = (self.mouse_pos.0 as f32, self.mouse_pos.1 as f32);
+                // Wheel over the open picker scrolls its
+                // selection (rows move with the highlight);
+                // fractional pixel deltas accumulate by row.
+                let over_picker = self.picker.is_open()
+                    && self.picker_rects.iter().any(|(_, rx, ry, rw, rh)| {
+                        mx >= *rx && mx < rx + rw && my >= *ry && my < ry + rh
+                    });
+                if over_picker {
+                    self.picker_wheel_acc -= dy_px;
+                    let steps = (self.picker_wheel_acc / line_h).trunc() as i32;
+                    if steps != 0 {
+                        self.picker.scroll_by(steps);
+                        self.picker_wheel_acc -= steps as f32 * line_h;
+                    }
+                    self.needs_redraw = true;
+                    return;
+                }
                 let over_sidebar = self.sidebar_rect.is_some_and(|(sx, sy, sw, sh)| {
                     mx >= sx && mx < sx + sw && my >= sy && my < sy + sh
                 });
                 if over_sidebar {
                     let area_h = self.sidebar_rect.map_or(self.text_height, |r| r.3);
-                    let count = self.sidebar_entries.len().max(1);
+                    let count = self.sidebar.visible_count(&self.sidebar_entries).max(1);
                     self.sidebar.scroll_by(-dy_px, area_h, line_h, count);
                 } else {
                     // Scroll the pane under the pointer; outside

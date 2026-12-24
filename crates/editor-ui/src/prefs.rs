@@ -1,11 +1,11 @@
 //! Preferences window state (pure logic; rendering and font
 //! reloading live in `app.rs`).
 //!
-//! The panel has five rows — Theme, Font family, Font size, Tab
-//! size, Indentation — navigated with Up/Down (or Tab), changed
-//! with Left/Right (or Enter to cycle forward; on the
-//! Indentation row Enter toggles). Font size also responds to
-//! `+`/`-`. All changes apply immediately and persist to
+//! The panel has six rows — Theme, Font family, Font size, Tab
+//! size, Indentation, Whitespace — navigated with Up/Down (or
+//! Tab), changed with Left/Right (or Enter to cycle forward; on
+//! the boolean rows Enter toggles). Font size also responds
+//! to `+`/`-`. All changes apply immediately and persist to
 //! `settings.json`.
 
 /// Which preferences row is currently focused.
@@ -16,16 +16,18 @@ pub enum PrefRow {
     FontSize,
     TabSize,
     Indentation,
+    Whitespace,
 }
 
 impl PrefRow {
     /// All rows in display order.
-    pub const ALL: [PrefRow; 5] = [
+    pub const ALL: [PrefRow; 6] = [
         PrefRow::Theme,
         PrefRow::FontFamily,
         PrefRow::FontSize,
         PrefRow::TabSize,
         PrefRow::Indentation,
+        PrefRow::Whitespace,
     ];
 
     /// Display label for the row.
@@ -36,6 +38,7 @@ impl PrefRow {
             PrefRow::FontSize => "Font size",
             PrefRow::TabSize => "Tab size",
             PrefRow::Indentation => "Indent",
+            PrefRow::Whitespace => "Whitespace",
         }
     }
 }
@@ -92,7 +95,7 @@ impl PrefsState {
         match self.row {
             PrefRow::Theme => self.theme_index = Self::cycle(self.theme_index, delta, theme_len),
             PrefRow::FontFamily => self.font_index = Self::cycle(self.font_index, delta, font_len),
-            PrefRow::FontSize | PrefRow::TabSize | PrefRow::Indentation => {}
+            PrefRow::FontSize | PrefRow::TabSize | PrefRow::Indentation | PrefRow::Whitespace => {}
         }
     }
 }
@@ -155,9 +158,11 @@ mod tests {
         prefs.move_row(true);
         assert_eq!(prefs.row, PrefRow::Indentation);
         prefs.move_row(true);
+        assert_eq!(prefs.row, PrefRow::Whitespace);
+        prefs.move_row(true);
         assert_eq!(prefs.row, PrefRow::Theme, "wraps past the bottom");
         prefs.move_row(false);
-        assert_eq!(prefs.row, PrefRow::Indentation, "wraps past the top");
+        assert_eq!(prefs.row, PrefRow::Whitespace, "wraps past the top");
     }
 
     #[test]

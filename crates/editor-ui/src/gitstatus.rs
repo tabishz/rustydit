@@ -201,6 +201,59 @@ pub fn query_git(root: &Path) -> GitInfo {
     info
 }
 
+/// Parses `git branch --format=%(refname:short)` output (one
+/// name per line).
+pub fn parse_branch_list(output: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(output)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Local branch names for `root` via the git CLI (empty when not
+/// a repo or git is missing).
+pub fn list_branches(root: &Path) -> Vec<String> {
+    git_output(root, &["branch", "--format=%(refname:short)"])
+        .map(|out| parse_branch_list(&out))
+        .unwrap_or_default()
+}
+
+/// Switches to `name` (`git switch`), creating it first when
+/// `create` is set (`git switch -c`). Returns the branch name on
+/// success, or the first stderr line / a validation message.
+pub fn switch_branch(root: &Path, name: &str, create: bool) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("invalid branch name '{name}'"));
+    }
+    let mut args = vec!["switch"];
+    if create {
+        args.push("-c");
+    }
+    args.push(name);
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("could not run git: {e}"))?;
+    if output.status.success() {
+        Ok(name.to_string())
+    } else {
+        let err = String::from_utf8_lossy(&output.stderr);
+        let first = err.lines().next().unwrap_or("git switch failed").trim();
+        Err(if first.is_empty() {
+            "git switch failed".to_string()
+        } else {
+            first.to_string()
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +327,74 @@ mod tests {
         assert!(parse_porcelain_z(b"").is_empty());
         assert!(parse_porcelain_z(b"\0\0").is_empty());
         assert!(parse_porcelain_z(b"X\0ab\0").is_empty());
+    }
+
+    #[test]
+    fn branch_list_parse_and_switch_roundtrip() {
+        assert_eq!(
+            parse_branch_list(b"main\nfeature/x\n\n  dev  \n"),
+            vec![
+                "main".to_string(),
+                "feature/x".to_string(),
+                "dev".to_string()
+            ]
+        );
+        assert!(parse_branch_list(b"").is_empty());
+        // Invalid names are rejected before git runs.
+        let dir = std::env::temp_dir();
+        assert!(switch_branch(&dir, "-evil", true).is_err());
+        assert!(switch_branch(&dir, "has space", true).is_err());
+        assert!(switch_branch(&dir, "  ", false).is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustedit-gitstatus-branches-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| Command::new("git").arg("-C").arg(&dir).args(args).output();
+        let cleanup = |dir: &Path| {
+            let _ = std::fs::remove_dir_all(dir);
+        };
+        match run(&["init", "-q"]) {
+            Ok(o) if o.status.success() => {}
+            _ => {
+                cleanup(&dir);
+                return; // no git: parse/validation cases above still covered
+            }
+        }
+        assert!(
+            run(&[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ])
+            .unwrap()
+            .status
+            .success()
+        );
+        let branches = list_branches(&dir);
+        assert_eq!(branches.len(), 1, "{branches:?}");
+        let first = branches[0].clone();
+        assert_eq!(
+            switch_branch(&dir, "feature/test", true).unwrap(),
+            "feature/test"
+        );
+        let branches = list_branches(&dir);
+        assert!(
+            branches.contains(&"feature/test".to_string()),
+            "{branches:?}"
+        );
+        assert_eq!(query_git(&dir).branch.as_deref(), Some("feature/test"));
+        assert_eq!(switch_branch(&dir, &first, false).unwrap(), first);
+        assert_eq!(query_git(&dir).branch.as_deref(), Some(first.as_str()));
+        cleanup(&dir);
     }
 
     #[test]

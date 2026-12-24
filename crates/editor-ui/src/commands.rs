@@ -128,6 +128,8 @@ pub enum CommandAction {
     ZoomOut,
     /// Reset the font size to the startup value (`Cmd+0`).
     ZoomReset,
+    /// Toggle whitespace markers (spaces, tabs, line endings).
+    ToggleWhitespace,
     /// Join the lines touched by each selection (`Cmd+J`).
     JoinLines,
     /// Delete the lines touched by each selection
@@ -440,6 +442,11 @@ pub const COMMANDS: &[Command] = &[
         id: "editor.zoom_reset",
         name: "Zoom Reset",
         action: CommandAction::ZoomReset,
+    },
+    Command {
+        id: "editor.toggle_whitespace",
+        name: "Toggle Whitespace",
+        action: CommandAction::ToggleWhitespace,
     },
     Command {
         id: "editor.join_lines",

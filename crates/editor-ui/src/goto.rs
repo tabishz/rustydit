@@ -586,6 +586,23 @@ pub fn language_name(language: LanguageId) -> &'static str {
 /// Builds the language-picker rows: every language in
 /// [`ALL_LANGUAGES`] order, the `current` one marked with a
 /// `"current"` detail.
+/// Builds the Encoding picker rows (default UTF-8 first,
+/// `current` marked).
+pub fn encoding_picker_items(current: crate::encoding::Encoding) -> Vec<PickerItem> {
+    crate::encoding::Encoding::ALL
+        .iter()
+        .map(|&encoding| PickerItem::Encoding {
+            name: encoding.label().to_string(),
+            detail: if encoding == current {
+                "current".to_string()
+            } else {
+                String::new()
+            },
+            encoding,
+        })
+        .collect()
+}
+
 pub fn language_picker_items(current: LanguageId) -> Vec<PickerItem> {
     ALL_LANGUAGES
         .iter()
@@ -619,6 +636,37 @@ pub fn theme_picker_items(choices: &[crate::theme::ThemeChoice], current: &str) 
         .collect()
 }
 
+/// Builds the branch-picker rows: the current branch first,
+/// then the rest, plus a create row when `query` is a non-empty
+/// name that is not already a branch (so the user can create it
+/// by simply accepting the row).
+pub fn git_branch_items(
+    branches: &[String],
+    current: Option<&str>,
+    query: &str,
+) -> Vec<PickerItem> {
+    let mut ordered: Vec<&String> = branches.iter().collect();
+    ordered.sort_by(|a, b| {
+        let a_cur = Some(a.as_str()) == current;
+        let b_cur = Some(b.as_str()) == current;
+        b_cur.cmp(&a_cur).then_with(|| a.cmp(b))
+    });
+    let mut items: Vec<PickerItem> = ordered
+        .into_iter()
+        .map(|name| PickerItem::GitBranch {
+            current: Some(name.as_str()) == current,
+            name: name.clone(),
+        })
+        .collect();
+    let query = query.trim();
+    if !query.is_empty() && !branches.iter().any(|b| b == query) {
+        items.push(PickerItem::GitBranchCreate {
+            name: query.to_string(),
+        });
+    }
+    items
+}
+
 /// Which picker is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerKind {
@@ -636,6 +684,12 @@ pub enum PickerKind {
     Theme,
     /// Insert Snippet: the input filters the snippet list.
     Snippet,
+    /// Git branch switcher: the input filters branches (and a
+    /// non-matching query offers creating that branch).
+    GitBranch,
+    /// Encoding picker (status bar): the input filters the
+    /// encoding list.
+    Encoding,
 }
 
 /// One picker row: either a goto candidate or a palette command.
@@ -678,6 +732,27 @@ pub enum PickerItem {
         /// The setting name choosing this row applies + persists.
         theme_name: String,
     },
+    /// An existing git branch offered by the branch picker.
+    GitBranch {
+        /// Branch name.
+        name: String,
+        /// Whether this is the checked-out branch.
+        current: bool,
+    },
+    /// Synthetic row: create a new branch named by the query.
+    GitBranchCreate {
+        /// New branch name (the typed query).
+        name: String,
+    },
+    /// An encoding offered by the status-bar Encoding picker.
+    Encoding {
+        /// Display name (`Encoding::label`).
+        name: String,
+        /// `"current"` for the active tab's encoding, else empty.
+        detail: String,
+        /// The encoding choosing this row applies to the tab.
+        encoding: crate::encoding::Encoding,
+    },
 }
 
 impl PickerItem {
@@ -689,6 +764,9 @@ impl PickerItem {
             PickerItem::Snippet { name, .. } => name,
             PickerItem::Language { name, .. } => name,
             PickerItem::Theme { name, .. } => name,
+            PickerItem::GitBranch { name, .. } => name,
+            PickerItem::GitBranchCreate { name } => name,
+            PickerItem::Encoding { name, .. } => name,
         }
     }
 
@@ -700,6 +778,15 @@ impl PickerItem {
             PickerItem::Snippet { trigger, .. } => trigger,
             PickerItem::Language { detail, .. } => detail,
             PickerItem::Theme { detail, .. } => detail,
+            PickerItem::GitBranch { current, .. } => {
+                if *current {
+                    "current"
+                } else {
+                    ""
+                }
+            }
+            PickerItem::GitBranchCreate { .. } => "new branch",
+            PickerItem::Encoding { detail, .. } => detail,
         }
     }
 }
@@ -840,6 +927,26 @@ impl PickerState {
         self.selected = 0;
     }
 
+    /// Opens the Encoding picker with an empty filter; App
+    /// sets the rows via `set_items`.
+    pub fn open_encoding(&mut self) {
+        self.open = true;
+        self.kind = PickerKind::Encoding;
+        self.input.set_text("");
+        self.items.clear();
+        self.selected = 0;
+    }
+
+    /// Opens the git branch picker with an empty filter; App
+    /// sets the rows via `set_items`.
+    pub fn open_git_branch(&mut self) {
+        self.open = true;
+        self.kind = PickerKind::GitBranch;
+        self.input.set_text("");
+        self.items.clear();
+        self.selected = 0;
+    }
+
     /// Opens the Command Palette with an empty input.
     pub fn open_palette(&mut self) {
         self.open = true;
@@ -874,6 +981,17 @@ impl PickerState {
     /// Moves the selection one row up (clamped, no wrap).
     pub fn move_up(&mut self) {
         self.selected = self.selected.saturating_sub(1);
+    }
+
+    /// Scrolls the selection by `delta` rows (mouse wheel over
+    /// the picker): positive moves down, clamped at both ends.
+    pub fn scroll_by(&mut self, delta: i32) {
+        if self.items.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let next = self.selected as i32 + delta;
+        self.selected = next.clamp(0, self.items.len() as i32 - 1) as usize;
     }
 
     /// Selects a row (mouse hover/click positioning).
@@ -1120,6 +1238,46 @@ mod tests {
         assert_eq!(labels.first(), Some(&"Java"));
         // No match at all -> empty list (picker shows nothing).
         assert!(filter_picker_items(items, "zzzzqq").is_empty());
+    }
+
+    #[test]
+    fn picker_scroll_by_clamps_both_ends() {
+        let mut p = PickerState::new();
+        p.open_language();
+        p.set_items(language_picker_items(LanguageId::PlainText));
+        let len = p.items().len();
+        assert_eq!(p.selected(), 0);
+        p.scroll_by(3);
+        assert_eq!(p.selected(), 3);
+        p.scroll_by(10_000);
+        assert_eq!(p.selected(), len - 1);
+        p.scroll_by(-10_000);
+        assert_eq!(p.selected(), 0);
+        p.scroll_by(-1);
+        assert_eq!(p.selected(), 0);
+        // Empty picker: selection stays 0.
+        let mut empty = PickerState::new();
+        empty.scroll_by(5);
+        assert_eq!(empty.selected(), 0);
+    }
+
+    #[test]
+    fn encoding_picker_items_mark_current_and_filter() {
+        use crate::encoding::Encoding;
+        let items = encoding_picker_items(Encoding::Latin1);
+        assert_eq!(items.len(), Encoding::ALL.len());
+        assert_eq!(items[0].label(), "UTF-8"); // default first
+        let current: Vec<&str> = items
+            .iter()
+            .filter(|i| i.detail() == "current")
+            .map(|i| i.label())
+            .collect();
+        assert_eq!(current, vec!["ISO 8859-1"]);
+        let filtered = filter_picker_items(items, "utf-16");
+        let labels: Vec<&str> = filtered.iter().map(|i| i.label()).collect();
+        assert!(labels.contains(&"UTF-16LE"), "{labels:?}");
+        assert!(labels.contains(&"UTF-16BE"), "{labels:?}");
+        assert!(!labels.contains(&"ASCII"), "{labels:?}");
     }
 
     #[test]
