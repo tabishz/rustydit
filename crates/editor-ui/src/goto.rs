@@ -58,6 +58,32 @@ pub fn fuzzy_rank(labels: &[String], query: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Filters picker rows by `query` (fuzzy rank over each row's
+/// label — plus its detail when present, so e.g. a snippet's
+/// trigger matches too). An empty query keeps every row in
+/// order. Used by the fixed-list pickers (Language / Theme /
+/// Snippet) whose input text filters the list.
+pub fn filter_picker_items(items: Vec<PickerItem>, query: &str) -> Vec<PickerItem> {
+    if query.is_empty() {
+        return items;
+    }
+    let keys: Vec<String> = items
+        .iter()
+        .map(|item| {
+            let detail = item.detail();
+            if detail.is_empty() {
+                item.label().to_string()
+            } else {
+                format!("{} {}", item.label(), detail)
+            }
+        })
+        .collect();
+    fuzzy_rank(&keys, query)
+        .into_iter()
+        .map(|idx| items[idx].clone())
+        .collect()
+}
+
 fn fuzzy_rank_scored(labels: &[String], query: &str) -> Vec<(usize, u32)> {
     if query.is_empty() {
         return (0..labels.len()).map(|i| (i, 0)).collect();
@@ -504,6 +530,7 @@ pub const ALL_LANGUAGES: &[LanguageId] = &[
     LanguageId::Rust,
     LanguageId::TypeScript,
     LanguageId::Tsx,
+    LanguageId::JavaScript,
     LanguageId::Python,
     LanguageId::Json,
     LanguageId::Markdown,
@@ -532,6 +559,7 @@ pub fn language_name(language: LanguageId) -> &'static str {
         LanguageId::Rust => "Rust",
         LanguageId::TypeScript => "TypeScript",
         LanguageId::Tsx => "TSX",
+        LanguageId::JavaScript => "JavaScript",
         LanguageId::Python => "Python",
         LanguageId::Json => "JSON",
         LanguageId::Markdown => "Markdown",
@@ -602,6 +630,12 @@ pub enum PickerKind {
     /// several matches, Goto References): items are set once by
     /// App and are not rebuilt from the input text.
     Intel,
+    /// Select Language: the input filters the language list.
+    Language,
+    /// Select Theme: the input filters the theme list.
+    Theme,
+    /// Insert Snippet: the input filters the snippet list.
+    Snippet,
 }
 
 /// One picker row: either a goto candidate or a palette command.
@@ -775,11 +809,32 @@ impl PickerState {
         self.selected = 0;
     }
 
-    /// Opens the Insert Snippet picker: an Intel-kind fixed list
-    /// (`PickerItem::Snippet` rows App sets via `set_items`).
+    /// Opens the Insert Snippet picker: a filterable list
+    /// (`PickerItem::Snippet` rows App sets via `set_items`;
+    /// input edits re-filter them).
     pub fn open_snippets(&mut self) {
         self.open = true;
-        self.kind = PickerKind::Intel;
+        self.kind = PickerKind::Snippet;
+        self.input.set_text("");
+        self.items.clear();
+        self.selected = 0;
+    }
+
+    /// Opens the Select Language picker with an empty filter;
+    /// App sets the rows via `set_items`.
+    pub fn open_language(&mut self) {
+        self.open = true;
+        self.kind = PickerKind::Language;
+        self.input.set_text("");
+        self.items.clear();
+        self.selected = 0;
+    }
+
+    /// Opens the Select Theme picker with an empty filter; App
+    /// sets the rows via `set_items`.
+    pub fn open_theme(&mut self) {
+        self.open = true;
+        self.kind = PickerKind::Theme;
         self.input.set_text("");
         self.items.clear();
         self.selected = 0;
@@ -1050,6 +1105,24 @@ mod tests {
     }
 
     #[test]
+    fn filter_picker_items_filters_languages_by_query() {
+        let items = language_picker_items(LanguageId::PlainText);
+        // Empty query keeps everything, in order.
+        assert_eq!(filter_picker_items(items.clone(), "").len(), items.len());
+        // "java" narrows to JavaScript/Java rows only (fuzzy best
+        // first), never e.g. Python.
+        let java = filter_picker_items(items.clone(), "java");
+        let labels: Vec<&str> = java.iter().map(|i| i.label()).collect();
+        assert!(labels.contains(&"JavaScript"), "{labels:?}");
+        assert!(labels.contains(&"Java"), "{labels:?}");
+        assert!(!labels.contains(&"Python"), "{labels:?}");
+        // Exact-length match outranks the longer JavaScript label.
+        assert_eq!(labels.first(), Some(&"Java"));
+        // No match at all -> empty list (picker shows nothing).
+        assert!(filter_picker_items(items, "zzzzqq").is_empty());
+    }
+
+    #[test]
     fn file_mode_lists_tabs_then_workspace_files() {
         let files = vec![
             PathBuf::from("/ws/src/main.rs"),
@@ -1228,8 +1301,9 @@ mod tests {
 
     #[test]
     fn language_picker_items_cover_every_language_and_mark_current() {
-        // 23 variants on LanguageId today; the picker must list each.
-        assert_eq!(ALL_LANGUAGES.len(), 23);
+        // 24 variants on LanguageId today; the picker must list each.
+        assert_eq!(ALL_LANGUAGES.len(), 24);
+        assert!(ALL_LANGUAGES.contains(&LanguageId::JavaScript));
         let items = language_picker_items(LanguageId::Python);
         assert_eq!(items.len(), ALL_LANGUAGES.len());
         let mut langs = Vec::new();

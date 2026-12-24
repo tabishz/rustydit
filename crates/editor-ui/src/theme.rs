@@ -821,22 +821,108 @@ pub fn theme_choices(
     choices
 }
 
-/// Settings-file JSON with `theme_name` set: the existing
-/// document's other keys (e.g. `font_size`) are preserved;
+/// Parses an existing settings document into a JSON object map;
 /// unparseable or missing input starts from an empty object.
-pub fn settings_json_with_theme(existing: Option<&str>, theme_name: &str) -> String {
-    let mut object: serde_json::Map<String, serde_json::Value> = existing
+fn settings_object(existing: Option<&str>) -> serde_json::Map<String, serde_json::Value> {
+    existing
         .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
         .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    object.insert(
-        "theme".to_string(),
-        serde_json::Value::String(theme_name.to_string()),
-    );
+        .unwrap_or_default()
+}
+
+fn settings_text(object: serde_json::Map<String, serde_json::Value>) -> String {
     let mut text =
         serde_json::to_string_pretty(&serde_json::Value::Object(object)).unwrap_or_default();
     text.push('\n');
     text
+}
+
+/// Settings-file JSON with `theme_name` set: the existing
+/// document's other keys (e.g. `font_size`) are preserved;
+/// unparseable or missing input starts from an empty object.
+pub fn settings_json_with_theme(existing: Option<&str>, theme_name: &str) -> String {
+    let mut object = settings_object(existing);
+    object.insert(
+        "theme".to_string(),
+        serde_json::Value::String(theme_name.to_string()),
+    );
+    settings_text(object)
+}
+
+/// Settings-file JSON with theme, font size, and font family set:
+/// the existing document's other keys are preserved; unparseable
+/// or missing input starts from an empty object. A non-finite or
+/// out-of-range `font_size` is clamped into the accepted range
+/// (6..=72 points) so a corrupt value cannot poison startup.
+pub fn settings_json_with_prefs(
+    existing: Option<&str>,
+    theme_name: &str,
+    font_size: f32,
+    font_family: &str,
+    tab_size: u32,
+    translate_tabs_to_spaces: bool,
+) -> String {
+    let mut object = settings_object(existing);
+    object.insert(
+        "theme".to_string(),
+        serde_json::Value::String(theme_name.to_string()),
+    );
+    let size = if font_size.is_finite() {
+        font_size.clamp(6.0, 72.0)
+    } else {
+        14.0
+    };
+    let size = serde_json::Number::from_f64(size as f64)
+        .map(serde_json::Value::Number)
+        .unwrap_or_else(|| serde_json::Value::from(14));
+    object.insert("font_size".to_string(), size);
+    object.insert(
+        "font_family".to_string(),
+        serde_json::Value::String(font_family.to_string()),
+    );
+    object.insert(
+        "tab_size".to_string(),
+        serde_json::Value::from(tab_size.clamp(1, 16)),
+    );
+    object.insert(
+        "translate_tabs_to_spaces".to_string(),
+        serde_json::Value::from(translate_tabs_to_spaces),
+    );
+    settings_text(object)
+}
+
+/// Persists theme + font size + font family + indent settings
+/// into `<data_dir>/settings.json` (the same file/shaping
+/// `editor-app` reads; other keys — including per-language
+/// `syntax_settings` — are preserved). Written atomically (temp
+/// file + rename, like the session file). Errors are returned
+/// for the caller to surface as a notice — the change still
+/// applies for the session.
+#[allow(clippy::too_many_arguments)]
+pub fn persist_settings(
+    data_dir: &std::path::Path,
+    theme_name: &str,
+    font_size: f32,
+    font_family: &str,
+    tab_size: u32,
+    translate_tabs_to_spaces: bool,
+) -> Result<(), String> {
+    std::fs::create_dir_all(data_dir)
+        .map_err(|err| format!("could not create {}: {err}", data_dir.display()))?;
+    let path = data_dir.join("settings.json");
+    let existing = std::fs::read_to_string(&path).ok();
+    let text = settings_json_with_prefs(
+        existing.as_deref(),
+        theme_name,
+        font_size,
+        font_family,
+        tab_size,
+        translate_tabs_to_spaces,
+    );
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)
+        .map_err(|err| format!("could not write {}: {err}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|err| format!("could not save {}: {err}", path.display()))
 }
 
 /// Persists the theme setting into `<data_dir>/settings.json`

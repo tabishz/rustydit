@@ -726,6 +726,19 @@ impl Editor {
     }
 }
 
+/// Leading spaces/tabs of a line's content.
+fn line_indent(content: &str) -> String {
+    content
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect()
+}
+
+/// The line's own ending, or `"\n"` for an unterminated final line.
+fn line_ending_or_lf(ending: &str) -> &str {
+    if ending.is_empty() { "\n" } else { ending }
+}
+
 /// Inclusive line ranges touched by each selection, merged across
 /// overlapping/adjacent selections. A non-caret selection ending exactly
 /// at column 0 does not include that last line.
@@ -1010,6 +1023,194 @@ impl Editor {
         }
         let after = SelectionSet::from_selections_with_primary(after, primary_input);
         self.apply_transaction(edits, after, CoalesceKind::Other)
+    }
+
+    /// Deletes every line touched by a selection, including line
+    /// endings. When the deleted block reaches the buffer's final
+    /// line and that line has no trailing ending, the previous
+    /// line's ending is removed too, so the text does not gain a
+    /// stray trailing newline. Selections collapse to carets at the
+    /// deletion points. One undo transaction.
+    pub fn delete_lines(&mut self) -> bool {
+        let blocks = selection_line_blocks(&self.buffer, self.selections.selections());
+        if blocks.is_empty() {
+            return false;
+        }
+        let last_line = self.buffer.len_lines() - 1;
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        let mut caret_starts: Vec<usize> = Vec::new();
+        for &(s, e) in &blocks {
+            let mut start = self.buffer.line_range(s).start;
+            let end = self.buffer.line_range(e).end;
+            if e == last_line && s > 0 && self.buffer.line_ending(e).is_empty() {
+                start = self.buffer.line_content_range(s - 1).end;
+            }
+            caret_starts.push(start);
+            edits.push((start..end, String::new()));
+        }
+        let primary_input = self.selections.primary_index().unwrap_or(0);
+        let mut after: Vec<Selection> = Vec::new();
+        let mut delta: i64 = 0;
+        for (i, edit) in edits.iter().enumerate() {
+            let caret = (caret_starts[i] as i64 + delta).max(0) as usize;
+            after.push(Selection::caret(caret));
+            delta -= edit.0.len() as i64;
+        }
+        let after = SelectionSet::from_selections_with_primary(after, primary_input);
+        self.apply_edits(edits, Some(after))
+    }
+
+    /// Inserts a new line below each line touched by a selection,
+    /// pre-filled with that line's indentation; the selections move
+    /// to carets on the new lines after the indentation. One undo
+    /// transaction. Multiple selections on one line insert once.
+    pub fn insert_line_below(&mut self) -> bool {
+        let mut lines: Vec<usize> = Vec::new();
+        for sel in self.selections.selections() {
+            let line = self.buffer.char_to_line(sel.head);
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+        if lines.is_empty() {
+            return false;
+        }
+        lines.sort_unstable();
+        let primary_line = self
+            .selections
+            .primary()
+            .map(|p| self.buffer.char_to_line(p.head));
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        let mut carets: Vec<usize> = Vec::new();
+        let mut primary_idx = 0usize;
+        let mut delta: i64 = 0;
+        for (idx, &line) in lines.iter().enumerate() {
+            let indent = line_indent(&self.buffer.line_content(line));
+            let ending = line_ending_or_lf(self.buffer.line_ending(line));
+            let insert_at = self.buffer.line_content_range(line).end;
+            let inserted = format!("{ending}{indent}");
+            carets.push(
+                (insert_at as i64
+                    + ending.chars().count() as i64
+                    + indent.chars().count() as i64
+                    + delta) as usize,
+            );
+            if Some(line) == primary_line {
+                primary_idx = idx;
+            }
+            delta += inserted.chars().count() as i64;
+            edits.push((insert_at..insert_at, inserted));
+        }
+        let after: Vec<Selection> = carets.iter().map(|&c| Selection::caret(c)).collect();
+        let after = SelectionSet::from_selections_with_primary(after, primary_idx);
+        self.apply_edits(edits, Some(after))
+    }
+
+    /// Inserts a new line above each line touched by a selection,
+    /// pre-filled with that line's indentation; the selections move
+    /// to carets on the new lines after the indentation. One undo
+    /// transaction. Multiple selections on one line insert once.
+    pub fn insert_line_above(&mut self) -> bool {
+        let mut lines: Vec<usize> = Vec::new();
+        for sel in self.selections.selections() {
+            let line = self.buffer.char_to_line(sel.head);
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
+        if lines.is_empty() {
+            return false;
+        }
+        lines.sort_unstable();
+        let primary_line = self
+            .selections
+            .primary()
+            .map(|p| self.buffer.char_to_line(p.head));
+        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        let mut carets: Vec<usize> = Vec::new();
+        let mut primary_idx = 0usize;
+        let mut delta: i64 = 0;
+        for (idx, &line) in lines.iter().enumerate() {
+            let indent = line_indent(&self.buffer.line_content(line));
+            let ending = line_ending_or_lf(self.buffer.line_ending(line));
+            let insert_at = self.buffer.line_range(line).start;
+            let inserted = format!("{indent}{ending}");
+            carets.push((insert_at as i64 + indent.chars().count() as i64 + delta) as usize);
+            if Some(line) == primary_line {
+                primary_idx = idx;
+            }
+            delta += inserted.chars().count() as i64;
+            edits.push((insert_at..insert_at, inserted));
+        }
+        let after: Vec<Selection> = carets.iter().map(|&c| Selection::caret(c)).collect();
+        let after = SelectionSet::from_selections_with_primary(after, primary_idx);
+        self.apply_edits(edits, Some(after))
+    }
+
+    /// Adds a cursor on the line above the primary selection (same
+    /// columns, clamped; a range selection is mirrored). The new
+    /// selection becomes primary, so repeating walks upward. No-op
+    /// (returns `false`) when the primary selection is already on
+    /// the first line.
+    pub fn add_cursor_above(&mut self) -> bool {
+        self.add_cursor_relative(-1)
+    }
+
+    /// Adds a cursor on the line below the primary selection (same
+    /// columns, clamped; a range selection is mirrored). The new
+    /// selection becomes primary, so repeating walks downward.
+    /// No-op (returns `false`) when the primary selection is
+    /// already on the last line.
+    pub fn add_cursor_below(&mut self) -> bool {
+        self.add_cursor_relative(1)
+    }
+
+    fn add_cursor_relative(&mut self, delta_line: i32) -> bool {
+        let Some(primary) = self.selections.primary() else {
+            return false;
+        };
+        let (anchor_line, anchor_col) = self.buffer.char_to_line_col(primary.anchor);
+        let (head_line, head_col) = self.buffer.char_to_line_col(primary.head);
+        let shifted = |line: usize, col: usize| -> Option<usize> {
+            let target = line as i32 + delta_line;
+            if target < 0 || target as usize >= self.buffer.len_lines() {
+                return None;
+            }
+            Some(self.buffer.line_col_to_char(target as usize, col))
+        };
+        let (Some(new_anchor), Some(new_head)) = (
+            shifted(anchor_line, anchor_col),
+            shifted(head_line, head_col),
+        ) else {
+            return false;
+        };
+        let before = self.selections.selections().len();
+        self.selections.add(Selection::new(new_anchor, new_head));
+        self.selections.selections().len() > before
+    }
+
+    /// Selects every line touched by a selection in full, including
+    /// line endings (the final line keeps whatever). One selection
+    /// per merged block.
+    pub fn select_lines(&mut self) -> bool {
+        let blocks = selection_line_blocks(&self.buffer, self.selections.selections());
+        if blocks.is_empty() {
+            return false;
+        }
+        let primary_pos = self.selections.primary().map(|p| p.start()).unwrap_or(0);
+        let mut primary_idx = 0usize;
+        let mut selections: Vec<Selection> = Vec::new();
+        for (idx, &(s, e)) in blocks.iter().enumerate() {
+            let start = self.buffer.line_range(s).start;
+            let end = self.buffer.line_range(e).end;
+            if primary_pos >= start && primary_pos < end {
+                primary_idx = idx;
+            }
+            selections.push(Selection::new(start, end));
+        }
+        self.selections = SelectionSet::from_selections_with_primary(selections, primary_idx);
+        self.break_undo_group();
+        true
     }
 
     /// Sorts the lines touched by each selection (`SortOrder`, stable;

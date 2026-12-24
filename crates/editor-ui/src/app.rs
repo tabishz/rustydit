@@ -242,7 +242,10 @@ fn byte_diff(old: &str, new: &str) -> (usize, usize, String) {
 /// attached to an id that dispatch does not recognise.
 const MENU_NEW_TAB: &str = "menu.new_tab";
 const MENU_NEW_WINDOW: &str = "menu.new_window";
+const MENU_OPEN_FILE: &str = "menu.open_file";
+const MENU_OPEN_FOLDER: &str = "menu.open_folder";
 const MENU_SAVE_AS: &str = "menu.save_as";
+const MENU_PREFERENCES: &str = "menu.preferences";
 
 /// Maps a native-menu id to the command it dispatches. Clipboard
 /// items (`menu.cut`/`copy`/`paste`), Quit, and unknown ids return
@@ -251,6 +254,8 @@ fn menu_action_for_id(id: &str) -> Option<CommandAction> {
     Some(match id {
         MENU_NEW_TAB => CommandAction::NewTab,
         MENU_NEW_WINDOW => CommandAction::NewWindow,
+        MENU_OPEN_FILE => CommandAction::OpenFile,
+        MENU_OPEN_FOLDER => CommandAction::OpenFolder,
         MENU_SAVE_AS => CommandAction::SaveAs,
         "menu.save" => CommandAction::Save,
         "menu.close_tab" => CommandAction::CloseTab,
@@ -262,6 +267,10 @@ fn menu_action_for_id(id: &str) -> Option<CommandAction> {
         "menu.toggle_split" => CommandAction::ToggleSplit,
         "menu.goto_anything" => CommandAction::GotoAnything,
         "menu.python_console" => CommandAction::PythonConsole,
+        MENU_PREFERENCES => CommandAction::Preferences,
+        "menu.zoom_in" => CommandAction::ZoomIn,
+        "menu.zoom_out" => CommandAction::ZoomOut,
+        "menu.zoom_reset" => CommandAction::ZoomReset,
         _ => return None,
     })
 }
@@ -319,6 +328,49 @@ fn save_display_name(path: &Path) -> String {
     )
 }
 
+/// The user's answer to the unsaved-changes prompt shown before a
+/// dirty tab closes (or the app quits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseChoice {
+    /// Save the buffer, then close.
+    Save,
+    /// Close without saving (discard the changes).
+    Discard,
+    /// Abort the close/quit; everything stays as it is.
+    Cancel,
+}
+
+/// Maps the native confirmation dialog result to a [`CloseChoice`].
+/// Anything unexpected (including the dialog being dismissed) is a
+/// Cancel: closing must never proceed on an ambiguous answer.
+fn map_dialog_result(result: rfd::MessageDialogResult) -> CloseChoice {
+    match result {
+        rfd::MessageDialogResult::Yes => CloseChoice::Save,
+        rfd::MessageDialogResult::No => CloseChoice::Discard,
+        _ => CloseChoice::Cancel,
+    }
+}
+
+/// Whether a close may proceed given the prompt answer and (for
+/// [`CloseChoice::Save`]) the save attempt's outcome. A cancelled or
+/// failed save aborts the close so unsaved work is never lost.
+fn should_proceed_close(choice: CloseChoice, save: Option<&SaveOutcome>) -> bool {
+    match choice {
+        CloseChoice::Discard => true,
+        CloseChoice::Cancel => false,
+        CloseChoice::Save => matches!(save, Some(SaveOutcome::Saved(_))),
+    }
+}
+
+/// Indices of tabs whose dirty flags are set, in tab order.
+fn dirty_tab_indices(flags: &[bool]) -> Vec<usize> {
+    flags
+        .iter()
+        .enumerate()
+        .filter_map(|(i, dirty)| dirty.then_some(i))
+        .collect()
+}
+
 /// The status-bar notice for a [`SaveOutcome`].
 fn save_outcome_notice(outcome: &SaveOutcome) -> String {
     match outcome {
@@ -353,6 +405,7 @@ fn comment_tokens(language: LanguageId) -> Option<CommentTokens> {
         LanguageId::Rust
         | LanguageId::TypeScript
         | LanguageId::Tsx
+        | LanguageId::JavaScript
         | LanguageId::C
         | LanguageId::Cpp
         | LanguageId::Go
@@ -771,7 +824,40 @@ struct App {
     syntax: SyntaxEngine,
     atlas: Atlas,
     theme: Theme,
-    menlo: bool,
+    /// The font family the layout code names explicitly
+    /// (`Family::Name(name)`), or `None` for the generic
+    /// monospace family. Leaked to `'static` (one allocation per
+    /// font switch); the persisted setting is `font_family`.
+    named_family: Option<&'static str>,
+    /// The font family setting (persisted to `settings.json`).
+    font_family: String,
+    /// Font size at startup (the Cmd+0 zoom-reset target).
+    base_font_size: f32,
+    /// Global indent width in columns (1..=16).
+    tab_size: u32,
+    /// Global Tab behaviour: insert spaces (true) or a tab.
+    translate_tabs_to_spaces: bool,
+    /// Detect indentation from buffer content when no
+    /// per-language override applies to a tab.
+    detect_indentation: bool,
+    /// Per-language indentation overrides (`syntax_settings`).
+    syntax_indent: Vec<crate::SyntaxIndentSetting>,
+    /// Whether the preferences panel (`Cmd+,`) is open.
+    prefs_open: bool,
+    /// Preferences panel state (focused row + list positions).
+    prefs: crate::prefs::PrefsState,
+    /// Theme choices shown in the panel, refreshed on open.
+    prefs_theme_choices: Vec<(String, String)>,
+    /// Lazily scanned code-font families for the panel (first
+    /// preferences open only; never at startup).
+    font_families: Option<Vec<String>>,
+    /// Panel rect recorded by the last prefs draw (mouse routing).
+    prefs_panel_rect: Option<(f32, f32, f32, f32)>,
+    /// Row hitboxes recorded by the last prefs draw.
+    prefs_row_rects: Vec<(f32, f32, f32, f32, crate::prefs::PrefRow)>,
+    /// Font-size `[-]`/`[+]` hitboxes from the last prefs draw.
+    prefs_size_minus_rect: Option<(f32, f32, f32, f32)>,
+    prefs_size_plus_rect: Option<(f32, f32, f32, f32)>,
     tabs: Vec<Tab>,
     active: usize,
     scale: f64,
@@ -990,14 +1076,20 @@ struct App {
     py_console_window_start: usize,
 }
 
-/// Loads the editor font system: a direct Menlo.ttc load into a
-/// fresh fontdb (no system scan) when Menlo is present and parses
-/// to a usable face; otherwise the full [`FontSystem::new`] system
-/// scan. Returns the system plus whether Menlo is in use (the
-/// layout code names the family explicitly when it is).
-fn load_font_system() -> (FontSystem, bool) {
+/// Loads the editor font system for `family`.
+///
+/// Menlo takes the direct-load fast path (a Menlo.ttc load into a
+/// fresh fontdb, no system scan) when present and parseable; any
+/// other family needs the full system scan (only ever paid on an
+/// explicit non-Menlo request, never on the default startup path).
+/// Returns the system plus the family the layout should name
+/// explicitly (`Some(family)`/`Some("Menlo")` fallback), or `None`
+/// when even Menlo is unavailable (generic monospace then). An
+/// unknown family falls back to Menlo so text always renders.
+fn load_font_system_for(family: &str) -> (FontSystem, Option<String>) {
     let menlo_path = Path::new("/System/Library/Fonts/Menlo.ttc");
-    if let Ok(bytes) = std::fs::read(menlo_path) {
+    let load_menlo_direct = |menlo_path: &Path| -> Option<FontSystem> {
+        let bytes = std::fs::read(menlo_path).ok()?;
         let mut db = fontdb::Database::new();
         db.load_font_data(bytes);
         let menlo_ok = db
@@ -1008,13 +1100,77 @@ fn load_font_system() -> (FontSystem, bool) {
                 weight: fontdb::Weight::NORMAL,
             })
             .is_some();
-        if menlo_ok {
+        menlo_ok.then(|| {
             db.set_monospace_family("Menlo");
             let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
-            return (FontSystem::new_with_locale_and_db(locale, db), true);
+            FontSystem::new_with_locale_and_db(locale, db)
+        })
+    };
+    let menlo_fallback =
+        |menlo_path: &Path| -> Option<String> { menlo_path.exists().then(|| "Menlo".to_string()) };
+    if family.eq_ignore_ascii_case("Menlo") {
+        return match load_menlo_direct(menlo_path) {
+            Some(system) => (system, Some("Menlo".to_string())),
+            None => (FontSystem::new(), menlo_fallback(menlo_path)),
+        };
+    }
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    let found = db
+        .query(&fontdb::Query {
+            families: &[fontdb::Family::Name(family)],
+            stretch: fontdb::Stretch::Normal,
+            style: fontdb::Style::Normal,
+            weight: fontdb::Weight::NORMAL,
+        })
+        .is_some();
+    if found {
+        db.set_monospace_family(family);
+        let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
+        return (
+            FontSystem::new_with_locale_and_db(locale, db),
+            Some(family.to_string()),
+        );
+    }
+    match load_menlo_direct(menlo_path) {
+        Some(system) => (system, Some("Menlo".to_string())),
+        None => {
+            let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
+            (
+                FontSystem::new_with_locale_and_db(locale, db),
+                menlo_fallback(menlo_path),
+            )
         }
     }
-    (FontSystem::new(), menlo_path.exists())
+}
+
+/// Leaks a font family name to feed `Attrs<'static>`/`Family::Name`.
+/// One small allocation per font switch (bounded by the number of
+/// switches); the alternative — restructuring every layout call
+/// site around a borrowed family — is far more invasive.
+fn leak_family_name(name: String) -> &'static str {
+    Box::leak(name.into_boxed_str())
+}
+
+/// Scans the system fonts once and returns the sorted, deduped
+/// monospace/code family names offered by the preferences panel
+/// (see [`crate::prefs::family_is_code_candidate`]). Menlo is
+/// always present (inserted first when the scan somehow misses
+/// it). Runs on first preferences open only — never at startup.
+fn scan_font_families() -> Vec<String> {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    let mut families: Vec<String> = db
+        .faces()
+        .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+        .filter(|name| crate::prefs::family_is_code_candidate(name))
+        .collect();
+    families.sort_by_key(|a| a.to_lowercase());
+    families.dedup();
+    if !families.iter().any(|f| f.eq_ignore_ascii_case("Menlo")) {
+        families.insert(0, "Menlo".to_string());
+    }
+    families
 }
 
 impl App {
@@ -1030,7 +1186,8 @@ impl App {
         // Menlo (CJK, colour emoji, rare symbols) are skipped by
         // the renderer instead of falling back to a system font.
         let font_t = Instant::now();
-        let (font_system, menlo) = load_font_system();
+        let (font_system, named_family) = load_font_system_for(&options.font_family);
+        let named_family = named_family.map(leak_family_name);
         crate::timing::duration("font_load", font_t.elapsed());
         // Live session: restored only when no CLI file args were
         // given (a directory arg still sets the workspace below
@@ -1123,7 +1280,21 @@ impl App {
             syntax: SyntaxEngine::new(),
             atlas: Atlas::new(),
             theme,
-            menlo,
+            named_family,
+            font_family: options.font_family.clone(),
+            base_font_size: options.font_size,
+            tab_size: options.tab_size,
+            translate_tabs_to_spaces: options.translate_tabs_to_spaces,
+            detect_indentation: options.detect_indentation,
+            syntax_indent: options.syntax_indent.clone(),
+            prefs_open: false,
+            prefs: crate::prefs::PrefsState::new(0, 0),
+            prefs_theme_choices: Vec::new(),
+            font_families: None,
+            prefs_panel_rect: None,
+            prefs_row_rects: Vec::new(),
+            prefs_size_minus_rect: None,
+            prefs_size_plus_rect: None,
             tabs: Vec::new(),
             active: 0,
             scale: 1.0,
@@ -1246,10 +1417,9 @@ impl App {
     fn default_attrs(&self) -> Attrs<'static> {
         let fg = self.theme.foreground;
         Attrs::new()
-            .family(if self.menlo {
-                Family::Name("Menlo")
-            } else {
-                Family::Monospace
+            .family(match self.named_family {
+                Some(name) => Family::Name(name),
+                None => Family::Monospace,
             })
             .color(Color::rgb(fg[0], fg[1], fg[2]))
     }
@@ -1325,13 +1495,21 @@ impl App {
         let built = (|| -> muda::Result<muda::Menu> {
             let menu = muda::Menu::new();
 
-            let app_sub = muda::Submenu::new("RustEdit", true);
+            let app_sub = muda::Submenu::new("Rustydit", true);
             app_sub.append(&muda::PredefinedMenuItem::about(None, None))?;
             app_sub.append(&muda::PredefinedMenuItem::separator())?;
+            // Settings… (Cmd+,) with an accelerator like the File
+            // items; the winit fallback in on_key covers the menu
+            // accelerator being consumed differently per macOS state.
+            app_sub.append(&item(
+                MENU_PREFERENCES,
+                "Settings...",
+                accel(meta, Code::Comma),
+            ))?;
             // Own Quit item (no accelerator): Cmd+Q stays on the
             // winit path so it respects keybindings.json, and a
             // click still flushes the live session before exit.
-            app_sub.append(&item("menu.quit", "Quit RustEdit", None))?;
+            app_sub.append(&item("menu.quit", "Quit Rustydit", None))?;
             menu.append(&app_sub)?;
 
             let file_sub = muda::Submenu::new("File", true);
@@ -1341,6 +1519,8 @@ impl App {
                 "New Window",
                 accel(meta, Code::KeyN),
             ))?;
+            file_sub.append(&item(MENU_OPEN_FILE, "Open...", accel(meta, Code::KeyO)))?;
+            file_sub.append(&item(MENU_OPEN_FOLDER, "Open Folder...", None))?;
             file_sub.append(&item("menu.save", "Save", accel(meta, Code::KeyS)))?;
             file_sub.append(&item(
                 MENU_SAVE_AS,
@@ -1385,6 +1565,13 @@ impl App {
                 "Toggle Split Editor",
                 accel(meta | Modifiers::ALT, Code::Backslash),
             ))?;
+            view_sub.append(&item("menu.zoom_in", "Zoom In", accel(meta, Code::Equal)))?;
+            view_sub.append(&item("menu.zoom_out", "Zoom Out", accel(meta, Code::Minus)))?;
+            view_sub.append(&item(
+                "menu.zoom_reset",
+                "Zoom Reset",
+                accel(meta, Code::Digit0),
+            ))?;
             view_sub.append(&muda::PredefinedMenuItem::separator())?;
             view_sub.append(&item(
                 "menu.goto_anything",
@@ -1416,8 +1603,10 @@ impl App {
             "menu.copy" => self.copy_selection(),
             "menu.paste" => self.paste(),
             "menu.quit" => {
-                self.write_session();
-                return true;
+                if self.confirm_quit() {
+                    self.write_session();
+                    return true;
+                }
             }
             _ => {
                 if let Some(action) = menu_action_for_id(id) {
@@ -1986,7 +2175,7 @@ impl App {
                 self.py_console.open();
                 if self.py_console.output().is_empty() {
                     self.py_console
-                        .push_line("RustEdit Python console — try: rustedit.insert_text('hello')");
+                        .push_line("Rustydit Python console — try: rustedit.insert_text('hello')");
                 }
             }
             self.needs_redraw = true;
@@ -2393,6 +2582,32 @@ impl App {
                     action: c.action,
                 })
                 .collect(),
+            PickerKind::Language => {
+                let query = self.picker.text().to_string();
+                let current = self.active_tab().language;
+                crate::goto::filter_picker_items(language_picker_items(current), &query)
+            }
+            PickerKind::Theme => {
+                let query = self.picker.text().to_string();
+                let choices = crate::theme::theme_choices(
+                    self.data_dir.as_deref(),
+                    self.workspace_root.as_deref(),
+                );
+                let items = crate::goto::theme_picker_items(&choices, &self.theme_name);
+                crate::goto::filter_picker_items(items, &query)
+            }
+            PickerKind::Snippet => {
+                let query = self.picker.text().to_string();
+                let items: Vec<PickerItem> = self
+                    .snippets
+                    .iter()
+                    .map(|s| PickerItem::Snippet {
+                        name: s.name.clone(),
+                        trigger: s.trigger.clone(),
+                    })
+                    .collect();
+                crate::goto::filter_picker_items(items, &query)
+            }
             // Fixed-result picker: keep the items App set once
             // (input edits do not rebuild definitions/references).
             PickerKind::Intel => self.picker.items().to_vec(),
@@ -2548,6 +2763,8 @@ impl App {
         match action {
             CommandAction::NewTab => self.new_tab(),
             CommandAction::NewWindow => self.new_window(),
+            CommandAction::OpenFile => self.open_file_dialog(),
+            CommandAction::OpenFolder => self.open_folder_dialog(),
             CommandAction::Save => self.save_active(),
             CommandAction::SaveAs => self.save_as_active(),
             CommandAction::SelectLanguage => self.open_language_picker(),
@@ -2647,6 +2864,49 @@ impl App {
             CommandAction::ToggleSpellcheck => self.toggle_spellcheck(),
             CommandAction::FixSpelling => self.fix_spelling(),
             CommandAction::PythonConsole => self.open_python_console(),
+            CommandAction::Preferences => self.toggle_prefs(),
+            CommandAction::ZoomIn => {
+                self.set_font_size(crate::prefs::zoom_step(self.font_size, 1));
+                self.persist_all_settings();
+            }
+            CommandAction::ZoomOut => {
+                self.set_font_size(crate::prefs::zoom_step(self.font_size, -1));
+                self.persist_all_settings();
+            }
+            CommandAction::ZoomReset => {
+                let base = self.base_font_size;
+                self.set_font_size(base);
+                self.persist_all_settings();
+            }
+            CommandAction::JoinLines => {
+                self.edit_active(|e| e.join_lines());
+            }
+            CommandAction::DeleteLine => {
+                self.edit_active(|e| e.delete_lines());
+            }
+            CommandAction::InsertLineBelow => {
+                self.edit_active(|e| e.insert_line_below());
+            }
+            CommandAction::InsertLineAbove => {
+                self.edit_active(|e| e.insert_line_above());
+            }
+            CommandAction::AddCursorAbove => {
+                self.move_active(|e| {
+                    e.add_cursor_above();
+                });
+            }
+            CommandAction::AddCursorBelow => {
+                self.move_active(|e| {
+                    e.add_cursor_below();
+                });
+            }
+            CommandAction::SelectLine => {
+                self.move_active(|e| {
+                    e.select_lines();
+                });
+            }
+            CommandAction::NextTab => self.next_tab(),
+            CommandAction::PrevTab => self.prev_tab(),
         }
     }
 
@@ -3183,6 +3443,7 @@ impl App {
         self.picker.is_open()
             || self.find_bar.is_open()
             || self.find_files.is_open()
+            || self.prefs_open
             || self.python_console_open()
     }
 
@@ -4045,8 +4306,17 @@ impl App {
     /// the buffer name and proposing its current directory/file name
     /// when it has a path. `None` = the user cancelled.
     fn pick_save_path(&self) -> Option<PathBuf> {
-        let tab = self.active_tab();
+        self.pick_save_path_for(self.active_tab())
+    }
+
+    /// [`Self::pick_save_path`] for an arbitrary tab (close prompts
+    /// save non-active tabs too).
+    fn pick_save_path_for(&self, tab: &Tab) -> Option<PathBuf> {
+        self.focus_window();
         let mut dialog = rfd::FileDialog::new().set_title(tab.title());
+        if let Some(window) = &self.window {
+            dialog = dialog.set_parent(window.as_ref());
+        }
         if let Some(existing) = &tab.path {
             if let Some(parent) = existing.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -4058,6 +4328,55 @@ impl App {
             }
         }
         dialog.save_file()
+    }
+
+    /// Opens a file via the native picker (File > Open… /
+    /// `Cmd+O` / palette), switching to its tab when already
+    /// open. Picker is window-parented so it opens foreground.
+    fn open_file_dialog(&mut self) {
+        self.focus_window();
+        let mut dialog = rfd::FileDialog::new().set_title("Open File");
+        if let Some(window) = &self.window {
+            dialog = dialog.set_parent(window.as_ref());
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.open_or_switch(&path);
+        }
+    }
+
+    /// Opens a folder via the native picker (File > Open
+    /// Folder…) and adopts it as the workspace: sidebar tree,
+    /// project index, and git status repoint at it and the
+    /// sidebar is shown. Open tabs are kept.
+    fn open_folder_dialog(&mut self) {
+        self.focus_window();
+        let mut dialog = rfd::FileDialog::new().set_title("Open Folder");
+        if let Some(window) = &self.window {
+            dialog = dialog.set_parent(window.as_ref());
+        }
+        if let Some(path) = dialog.pick_folder() {
+            self.open_workspace_folder(path);
+        }
+    }
+
+    /// Adopts `root` as the workspace root (see
+    /// [`Self::open_folder_dialog`]) and shows the sidebar tree.
+    fn open_workspace_folder(&mut self, root: PathBuf) {
+        self.workspace_root = Some(root.clone());
+        self.sidebar_built = false;
+        self.sidebar_entries.clear();
+        self.workspace_walked = false;
+        self.index = None;
+        self.index_cache_generation = 0;
+        self.index_symbols_cache.clear();
+        if !self.sidebar.is_open() {
+            self.sidebar.set_open(true);
+        }
+        self.ensure_sidebar_entries();
+        self.ensure_workspace_files();
+        self.refresh_git();
+        self.notice = Some(format!("Opened folder: {}", root.display()));
+        self.needs_redraw = true;
     }
 
     /// Shared save implementation. `force_dialog` (Save As) opens
@@ -4129,6 +4448,140 @@ impl App {
         }
     }
 
+    /// Saves tab `idx` (used by the unsaved-changes close prompt,
+    /// including for tabs that are not active) and returns the
+    /// outcome; the status notice is posted here as in
+    /// [`Self::save_inner`]. Direct tab edits are used instead of
+    /// `edit_active` so a non-active tab can be saved in place.
+    fn save_tab_idx(&mut self, idx: usize, force_dialog: bool) -> SaveOutcome {
+        let current_path = self.tabs[idx].path.clone();
+        let path = if force_dialog || current_path.is_none() {
+            match self.pick_save_path_for(&self.tabs[idx]) {
+                Some(chosen) => chosen,
+                None => {
+                    self.notice = Some(save_outcome_notice(&SaveOutcome::Cancelled));
+                    self.needs_redraw = true;
+                    return SaveOutcome::Cancelled;
+                }
+            }
+        } else {
+            current_path
+                .clone()
+                .expect("pathed when no dialog is forced")
+        };
+        let is_new_path = current_path.as_ref() != Some(&path);
+        let edits = trailing_whitespace_edits(&self.tabs[idx].editor);
+        if !edits.is_empty() {
+            self.tabs[idx].editor.apply_edits(edits, None);
+        }
+        let text = self.tabs[idx].editor.text();
+        let outcome = match std::fs::write(&path, &text) {
+            Ok(()) => {
+                if let Some(handle) = &self.index {
+                    handle.mark_dirty(&path, &text);
+                }
+                if is_new_path {
+                    let App { tabs, syntax, .. } = &mut *self;
+                    tabs[idx].path = Some(path.clone());
+                    tabs[idx].language = LanguageId::from_path(&path);
+                    tabs[idx].parsed = None;
+                    tabs[idx].spans.clear();
+                    let text_now = tabs[idx].editor.text();
+                    tabs[idx].sync_syntax_text(syntax, &text_now, "");
+                    if self.spell_enabled {
+                        self.refresh_spell_tab(idx);
+                    }
+                }
+                self.tabs[idx].editor.mark_saved();
+                SaveOutcome::Saved(path)
+            }
+            Err(e) => {
+                eprintln!("editor-ui: could not save {}: {e}", path.display());
+                SaveOutcome::Failed(path, e.to_string())
+            }
+        };
+        let saved = matches!(outcome, SaveOutcome::Saved(_));
+        self.notice = Some(save_outcome_notice(&outcome));
+        self.needs_redraw = true;
+        if saved {
+            self.update_title();
+        }
+        outcome
+    }
+
+    /// Brings the editor window to the front. Native dialogs
+    /// (close prompt, save picker) do not steal activation on
+    /// their own under rfd's macOS backend, so without this —
+    /// and without parenting the dialog to the window — they can
+    /// open behind other windows and only arrive on click.
+    fn focus_window(&self) {
+        if let Some(window) = &self.window {
+            window.focus_window();
+        }
+    }
+
+    /// Asks whether unsaved changes to `name` should be saved,
+    /// discarded, or abort the operation (native dialog,
+    /// parented to the editor window so it opens in the
+    /// foreground as an attached sheet).
+    fn prompt_close_choice(&self, name: &str) -> CloseChoice {
+        self.focus_window();
+        let mut dialog = rfd::MessageDialog::new()
+            .set_title("Save changes?")
+            .set_description(format!(
+                "{name} has unsaved changes.\n\nSave before closing?"
+            ))
+            .set_buttons(rfd::MessageButtons::YesNoCancel)
+            .set_level(rfd::MessageLevel::Warning);
+        if let Some(window) = &self.window {
+            dialog = dialog.set_parent(window.as_ref());
+        }
+        map_dialog_result(dialog.show())
+    }
+
+    /// Decides whether tab `idx` may close: clean tabs close
+    /// immediately; dirty tabs prompt (Save via [`Self::save_tab_idx`],
+    /// Discard, or Cancel). A cancelled/failed save keeps the tab.
+    fn confirm_close_tab(&mut self, idx: usize) -> bool {
+        if idx >= self.tabs.len() || !self.tabs[idx].editor.is_dirty() {
+            return true;
+        }
+        let name = self.tabs[idx].title();
+        let choice = self.prompt_close_choice(&name);
+        let save_outcome = if choice == CloseChoice::Save {
+            Some(self.save_tab_idx(idx, false))
+        } else {
+            None
+        };
+        let proceed = should_proceed_close(choice, save_outcome.as_ref());
+        if choice == CloseChoice::Discard {
+            // Honour the discard in the persisted session too: a
+            // discarded tab's contents must not be written back as
+            // dirty session state (matters on the quit path, where
+            // the tab itself stays in the vec). On the close path
+            // the tab is removed right after, so this is a no-op.
+            self.tabs[idx].editor.mark_saved();
+        }
+        if !proceed {
+            self.notice = Some("Close cancelled".to_string());
+            self.needs_redraw = true;
+        }
+        proceed
+    }
+
+    /// Confirms quitting with every dirty tab in turn. Any Cancel
+    /// (or failed/cancelled save) aborts the quit; discarded tabs
+    /// are left unsaved in their buffers (the app is exiting).
+    fn confirm_quit(&mut self) -> bool {
+        let flags: Vec<bool> = self.tabs.iter().map(|t| t.editor.is_dirty()).collect();
+        for idx in dirty_tab_indices(&flags) {
+            if !self.confirm_close_tab(idx) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Opens the Select Language picker (status-bar language click /
     /// palette command): an Intel-kind fixed list of every language,
     /// pre-selected on the active tab's current language.
@@ -4143,7 +4596,7 @@ impl App {
         self.hover.hide();
         self.completion.close();
         let current = self.active_tab().language;
-        self.picker.open_intel("");
+        self.picker.open_language();
         self.picker.set_items(language_picker_items(current));
         if let Some(pos) = crate::goto::ALL_LANGUAGES
             .iter()
@@ -4194,7 +4647,7 @@ impl App {
         let selected = choices
             .iter()
             .position(|c| c.name.eq_ignore_ascii_case(self.theme_name.trim()));
-        self.picker.open_intel("");
+        self.picker.open_theme();
         self.picker.set_items(items);
         if let Some(pos) = selected {
             self.picker.select(pos);
@@ -4227,7 +4680,15 @@ impl App {
         self.theme = theme;
         self.theme_name = name.to_string();
         let save_error = match &self.data_dir {
-            Some(dir) => crate::theme::persist_theme_name(dir, name).err(),
+            Some(dir) => crate::theme::persist_settings(
+                dir,
+                name,
+                self.font_size,
+                &self.font_family,
+                self.tab_size,
+                self.translate_tabs_to_spaces,
+            )
+            .err(),
             None => None,
         };
         let mut text = notice.unwrap_or_else(|| format!("Theme: {label}"));
@@ -4238,11 +4699,273 @@ impl App {
         self.needs_redraw = true;
     }
 
+    /// Persists theme + font size + font family to
+    /// `settings.json` (no-op without a data dir). Failures
+    /// surface as a status-bar notice; the change still applies
+    /// for the session.
+    fn persist_all_settings(&mut self) {
+        let Some(dir) = self.data_dir.clone() else {
+            return;
+        };
+        if let Err(err) = crate::theme::persist_settings(
+            &dir,
+            &self.theme_name,
+            self.font_size,
+            &self.font_family,
+            self.tab_size,
+            self.translate_tabs_to_spaces,
+        ) {
+            self.notice = Some(format!("Settings not saved: {err}"));
+        }
+    }
+
+    /// Switches the editor font family live: reloads the font
+    /// system (full scan for non-Menlo families), resets the
+    /// glyph atlas (at an event boundary, never mid-frame), and
+    /// re-probes the monospace advance. An unknown family falls
+    /// back to Menlo; the persisted setting then names the family
+    /// that actually loaded.
+    fn set_font_family(&mut self, family: &str) {
+        let family = crate::sanitize_font_family(family);
+        if family == self.font_family && self.named_family.is_some() {
+            return;
+        }
+        let (font_system, named) = load_font_system_for(&family);
+        self.font_system = font_system;
+        self.named_family = named.map(leak_family_name);
+        self.font_family = self.named_family.map(|n| n.to_string()).unwrap_or(family);
+        self.atlas.reset();
+        self.char_width = self.probe_char_width();
+        self.needs_redraw = true;
+    }
+
+    /// Sets the editor font size (clamped to the accepted range),
+    /// re-probing the monospace advance. No-op when unchanged.
+    fn set_font_size(&mut self, size: f32) {
+        let size = size.clamp(crate::prefs::MIN_FONT_SIZE, crate::prefs::MAX_FONT_SIZE);
+        if (size - self.font_size).abs() < f32::EPSILON {
+            return;
+        }
+        self.font_size = size;
+        self.char_width = self.probe_char_width();
+        self.needs_redraw = true;
+    }
+
+    /// Opens the preferences panel (`Cmd+,`), syncing the list
+    /// positions to the current theme/font selections and running
+    /// the one-time font-family scan. Other overlays close.
+    fn open_prefs(&mut self) {
+        let choices =
+            crate::theme::theme_choices(self.data_dir.as_deref(), self.workspace_root.as_deref());
+        let theme_index = choices
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(self.theme_name.trim()))
+            .unwrap_or(0);
+        self.prefs_theme_choices = choices.into_iter().map(|c| (c.name, c.label)).collect();
+        if self.font_families.is_none() {
+            self.font_families = Some(scan_font_families());
+        }
+        if let Some(families) = &mut self.font_families {
+            if !families
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&self.font_family))
+            {
+                families.insert(0, self.font_family.clone());
+            }
+        }
+        let font_index = self
+            .font_families
+            .as_ref()
+            .and_then(|families| {
+                families
+                    .iter()
+                    .position(|f| f.eq_ignore_ascii_case(&self.font_family))
+            })
+            .unwrap_or(0);
+        self.prefs = crate::prefs::PrefsState::new(theme_index, font_index);
+        self.prefs_open = true;
+        self.picker.close();
+        self.find_files.close();
+        self.find_bar.close();
+        self.completion.close();
+        self.needs_redraw = true;
+    }
+
+    /// Toggles the preferences panel (`Cmd+,`): open when closed,
+    /// close when open.
+    fn toggle_prefs(&mut self) {
+        if self.prefs_open {
+            self.prefs_open = false;
+            self.needs_redraw = true;
+        } else {
+            self.open_prefs();
+        }
+    }
+
+    /// Applies a +/- step to the focused preferences row (theme
+    /// and font cycle with wraparound; font size zooms) and
+    /// persists the full settings triple.
+    fn apply_pref_delta(&mut self, delta: i32) {
+        use crate::prefs::PrefRow;
+        match self.prefs.row {
+            PrefRow::Theme => {
+                let theme_len = self.prefs_theme_choices.len();
+                let font_len = self.font_families.as_ref().map_or(0, Vec::len);
+                self.prefs.cycle_focused(delta, theme_len, font_len);
+                if let Some((name, label)) = self
+                    .prefs_theme_choices
+                    .get(self.prefs.theme_index)
+                    .cloned()
+                {
+                    self.apply_theme_setting(&name, &label);
+                }
+            }
+            PrefRow::FontFamily => {
+                let families = self.font_families.clone().unwrap_or_default();
+                self.prefs
+                    .cycle_focused(delta, self.prefs_theme_choices.len(), families.len());
+                if let Some(family) = families.get(self.prefs.font_index).cloned() {
+                    self.set_font_family(&family);
+                }
+            }
+            PrefRow::FontSize => {
+                self.set_font_size(crate::prefs::zoom_step(self.font_size, delta));
+            }
+            PrefRow::TabSize => {
+                let next = (self.tab_size as i32 + delta)
+                    .clamp(crate::MIN_TAB_SIZE as i32, crate::MAX_TAB_SIZE as i32);
+                self.tab_size = next as u32;
+            }
+            PrefRow::Indentation => {
+                self.translate_tabs_to_spaces = delta > 0;
+            }
+        }
+        self.persist_all_settings();
+        self.needs_redraw = true;
+    }
+
+    /// Activates the next tab, wrapping around (`Ctrl+Tab`).
+    fn next_tab(&mut self) {
+        if !self.tabs.is_empty() {
+            let next = (self.active + 1) % self.tabs.len();
+            self.switch_tab(next);
+        }
+    }
+
+    /// Activates the previous tab, wrapping around
+    /// (`Ctrl+Shift+Tab`).
+    fn prev_tab(&mut self) {
+        if !self.tabs.is_empty() {
+            let n = self.tabs.len();
+            let prev = (self.active + n - 1) % n;
+            self.switch_tab(prev);
+        }
+    }
+
+    /// Keyboard handling while the preferences panel is open:
+    /// Esc closes, Up/Down/Tab move rows, Left/Right/Enter change
+    /// the focused row (Shift reverses), `+`/`-` zoom the font
+    /// size from any row. Everything else is swallowed so plain
+    /// typing never leaks into the editor behind the panel.
+    fn on_prefs_key(&mut self, chord: &KeyChord) -> KeyOutcome {
+        match chord.key {
+            KeyKind::Escape => {
+                self.prefs_open = false;
+                self.needs_redraw = true;
+            }
+            KeyKind::ArrowUp => {
+                self.prefs.move_row(false);
+                self.needs_redraw = true;
+            }
+            KeyKind::ArrowDown => {
+                self.prefs.move_row(true);
+                self.needs_redraw = true;
+            }
+            KeyKind::Tab => {
+                self.prefs.move_row(!chord.shift);
+                self.needs_redraw = true;
+            }
+            KeyKind::ArrowLeft => self.apply_pref_delta(-1),
+            KeyKind::ArrowRight => self.apply_pref_delta(1),
+            KeyKind::Enter => {
+                if self.prefs.row == crate::prefs::PrefRow::Indentation {
+                    // Enter toggles Spaces/Tabs on this row.
+                    self.translate_tabs_to_spaces = !self.translate_tabs_to_spaces;
+                    self.persist_all_settings();
+                    self.needs_redraw = true;
+                } else {
+                    self.apply_pref_delta(if chord.shift { -1 } else { 1 });
+                }
+            }
+            KeyKind::Character('+') | KeyKind::Character('=') => {
+                self.set_font_size(crate::prefs::zoom_step(self.font_size, 1));
+                self.persist_all_settings();
+            }
+            KeyKind::Character('-') | KeyKind::Character('_') => {
+                self.set_font_size(crate::prefs::zoom_step(self.font_size, -1));
+                self.persist_all_settings();
+            }
+            _ => {}
+        }
+        KeyOutcome::Handled
+    }
+
+    /// Mouse handling for the preferences panel: `[-]`/`[+]`
+    /// zoom, a row click focuses it (a second click on the
+    /// focused row cycles forward; Shift cycles backward), and a
+    /// click anywhere else closes the panel. Always consumed
+    /// while the panel is open.
+    fn on_prefs_mouse_down(&mut self, x: f64, y: f64) {
+        let (xf, yf) = (x as f32, y as f32);
+        let shift = self.modifiers.shift_key();
+        let inside =
+            |r: (f32, f32, f32, f32)| xf >= r.0 && xf < r.0 + r.2 && yf >= r.1 && yf < r.1 + r.3;
+        if self.prefs_size_minus_rect.is_some_and(inside) {
+            self.set_font_size(crate::prefs::zoom_step(self.font_size, -1));
+            self.persist_all_settings();
+            return;
+        }
+        if self.prefs_size_plus_rect.is_some_and(inside) {
+            self.set_font_size(crate::prefs::zoom_step(self.font_size, 1));
+            self.persist_all_settings();
+            return;
+        }
+        let hit_row = self
+            .prefs_row_rects
+            .iter()
+            .find(|(rx, ry, rw, rh, _)| xf >= *rx && xf < rx + rw && yf >= *ry && yf < ry + rh)
+            .map(|rect| rect.4);
+        if let Some(row) = hit_row {
+            if self.prefs.row == row {
+                self.apply_pref_delta(if shift { -1 } else { 1 });
+            } else {
+                self.prefs.row = row;
+                self.needs_redraw = true;
+            }
+            return;
+        }
+        if self.prefs_panel_rect.is_some_and(inside) {
+            return;
+        }
+        self.prefs_open = false;
+        self.needs_redraw = true;
+    }
+
     /// Closes tab `idx`; closing the last tab leaves a fresh untitled
     /// buffer so the window never has zero tabs. Split pane
     /// indices are remapped; the split ends when it can no longer
     /// show two distinct tabs.
+    /// Closes tab `idx` after the unsaved-changes prompt
+    /// ([`Self::confirm_close_tab`]); a Cancel (or cancelled/failed
+    /// save) keeps the tab open. All close paths (Cmd+W, menu,
+    /// palette, tab × click) funnel through here.
     fn close_tab(&mut self, idx: usize) {
+        if self.confirm_close_tab(idx) {
+            self.close_tab_inner(idx);
+        }
+    }
+
+    fn close_tab_inner(&mut self, idx: usize) {
         self.snippet_session = None;
         if idx >= self.tabs.len() {
             return;
@@ -4431,6 +5154,199 @@ impl App {
     /// Draws the find & replace bar rows between the tab bar and the
     /// text area, registering click hitboxes for the next mouse event.
     /// No-op (and no hitboxes) while closed.
+    /// Draws the preferences panel below the tab bar (Theme /
+    /// Font / Font size rows + a hint line) and records its
+    /// hitboxes for [`Self::on_prefs_mouse_down`].
+    fn draw_prefs(&mut self, quads: &mut Quads, line_buffer: &mut Buffer, width: f32, y0: f32) {
+        self.prefs_row_rects.clear();
+        self.prefs_size_minus_rect = None;
+        self.prefs_size_plus_rect = None;
+        if !self.prefs_open {
+            self.prefs_panel_rect = None;
+            return;
+        }
+        let theme = self.theme;
+        let line_h = self.line_height();
+        let pad = self.padding();
+        let scale = self.scale as f32;
+        let cw = self.char_width.max(1.0);
+        let px = pad * 0.5;
+        let pw = (width - pad).min(680.0 * scale).max(240.0 * scale);
+        let top_pad = pad * 0.35;
+        let row_count = crate::prefs::PrefRow::ALL.len();
+        let panel_h = top_pad * 2.0 + line_h * (row_count + 1) as f32;
+        quads.rect(px, y0, pw, panel_h, theme.rgba(theme.chrome_background));
+        self.prefs_panel_rect = Some((px, y0, pw, panel_h));
+        // Snapshot the row values before drawing (the draw calls
+        // borrow the font system mutably).
+        let focused = self.prefs.row;
+        let theme_value = self
+            .prefs_theme_choices
+            .get(self.prefs.theme_index)
+            .map_or_else(String::new, |(_, label)| label.clone());
+        let font_value = self.font_family.clone();
+        let size_value = format!("{} pt", self.font_size.round() as i32);
+        let tab_value = format!("{}", self.tab_size);
+        let indent_value = if self.translate_tabs_to_spaces {
+            "Spaces".to_string()
+        } else {
+            "Tabs".to_string()
+        };
+        let default_attrs = self.default_attrs();
+        let fg = Color::rgb(
+            theme.foreground[0],
+            theme.foreground[1],
+            theme.foreground[2],
+        );
+        let dim = Color::rgb(
+            theme.gutter_foreground[0],
+            theme.gutter_foreground[1],
+            theme.gutter_foreground[2],
+        );
+        let accent = Color::rgb(theme.accent[0], theme.accent[1], theme.accent[2]);
+        let label_x = px + pad * 0.5;
+        let value_x = label_x + cw * 16.0;
+        let mut dummy_rects: Vec<(BarClickTarget, f32, f32, f32, f32)> = Vec::new();
+        for (i, row) in crate::prefs::PrefRow::ALL.iter().enumerate() {
+            let ry = y0 + top_pad + line_h * i as f32;
+            let is_focused = *row == focused;
+            if is_focused {
+                quads.rect(px, ry, pw, line_h, rgba(theme.accent, 0.25));
+            }
+            self.prefs_row_rects.push((px, ry, pw, line_h, *row));
+            let marker = if is_focused { ">" } else { " " };
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(marker.to_string(), accent)],
+                &default_attrs,
+                label_x,
+                ry,
+                pw,
+                line_h,
+                None,
+            );
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(format!("{:<14}", row.label()), dim)],
+                &default_attrs,
+                label_x + cw * 2.0,
+                ry,
+                pw,
+                line_h,
+                None,
+            );
+            if *row == crate::prefs::PrefRow::FontSize {
+                let minus_x = value_x;
+                let after_minus = bar_segment(
+                    &mut self.font_system,
+                    &mut self.swash,
+                    line_buffer,
+                    &mut self.atlas,
+                    quads,
+                    &default_attrs,
+                    &mut dummy_rects,
+                    minus_x,
+                    ry,
+                    "[-]",
+                    fg,
+                    Some(theme.rgba(theme.tab_background)),
+                    None,
+                    pad,
+                    cw,
+                    line_h,
+                    scale,
+                );
+                self.prefs_size_minus_rect = Some((minus_x, ry, after_minus - minus_x, line_h));
+                draw_segments(
+                    &mut self.font_system,
+                    &mut self.swash,
+                    line_buffer,
+                    &mut self.atlas,
+                    quads,
+                    &[(size_value.clone(), fg)],
+                    &default_attrs,
+                    after_minus + cw,
+                    ry,
+                    pw,
+                    line_h,
+                    None,
+                );
+                let plus_x = after_minus + cw + size_value.chars().count() as f32 * cw + cw;
+                let after_plus = bar_segment(
+                    &mut self.font_system,
+                    &mut self.swash,
+                    line_buffer,
+                    &mut self.atlas,
+                    quads,
+                    &default_attrs,
+                    &mut dummy_rects,
+                    plus_x,
+                    ry,
+                    "[+]",
+                    fg,
+                    Some(theme.rgba(theme.tab_background)),
+                    None,
+                    pad,
+                    cw,
+                    line_h,
+                    scale,
+                );
+                self.prefs_size_plus_rect = Some((plus_x, ry, after_plus - plus_x, line_h));
+            } else {
+                let value = format!(
+                    "< {} >",
+                    match *row {
+                        crate::prefs::PrefRow::Theme => theme_value.as_str(),
+                        crate::prefs::PrefRow::FontFamily => font_value.as_str(),
+                        crate::prefs::PrefRow::TabSize => tab_value.as_str(),
+                        crate::prefs::PrefRow::Indentation => indent_value.as_str(),
+                        crate::prefs::PrefRow::FontSize => size_value.as_str(),
+                    }
+                );
+                draw_segments(
+                    &mut self.font_system,
+                    &mut self.swash,
+                    line_buffer,
+                    &mut self.atlas,
+                    quads,
+                    &[(value, fg)],
+                    &default_attrs,
+                    value_x,
+                    ry,
+                    pw,
+                    line_h,
+                    None,
+                );
+            }
+        }
+        let hint_y = y0 + top_pad + line_h * row_count as f32;
+        draw_segments(
+            &mut self.font_system,
+            &mut self.swash,
+            line_buffer,
+            &mut self.atlas,
+            quads,
+            &[(
+                "Up/Down: row   Left/Right, Enter: change   +/-: size   Esc: close".to_string(),
+                dim,
+            )],
+            &default_attrs,
+            label_x,
+            hint_y,
+            pw,
+            line_h,
+            None,
+        );
+    }
+
     fn draw_find_bar(
         &mut self,
         quads: &mut Quads,
@@ -4747,17 +5663,13 @@ impl App {
             theme.gutter_foreground[1],
             theme.gutter_foreground[2],
         );
-        let is_language_picker = matches!(
-            self.picker.items().first(),
-            Some(PickerItem::Language { .. })
-        );
-        let is_theme_picker = matches!(self.picker.items().first(), Some(PickerItem::Theme { .. }));
         let prompt = match self.picker.kind() {
             PickerKind::Goto => "Go to:",
             PickerKind::Palette => "Command:",
-            PickerKind::Intel if is_language_picker => "Language:",
-            PickerKind::Intel if is_theme_picker => "Theme:",
             PickerKind::Intel => "Jump to:",
+            PickerKind::Language => "Language:",
+            PickerKind::Theme => "Theme:",
+            PickerKind::Snippet => "Snippet:",
         };
         let prompt_w = prompt.chars().count() as f32 * cw + pad * 0.5;
         draw_segments(
@@ -4799,8 +5711,10 @@ impl App {
             match self.picker.kind() {
                 PickerKind::Goto => "type to search files, @symbols, :line, #word",
                 PickerKind::Palette => "type a command name",
-                PickerKind::Intel if is_language_picker => "choose a language for this tab",
                 PickerKind::Intel => "choose a definition / reference (Cmd+click = side-by-side)",
+                PickerKind::Language => "type to filter languages",
+                PickerKind::Theme => "type to filter themes",
+                PickerKind::Snippet => "type to filter snippets",
             },
         );
         let hint = "↑↓ navigate  Enter open  Esc close";
@@ -6354,6 +7268,12 @@ impl App {
             width,
             tab_h + find_h + self.picker_height(),
         );
+        self.draw_prefs(
+            &mut quads,
+            &mut line_buffer,
+            width,
+            tab_h + find_h + self.picker_height(),
+        );
         self.draw_hover(&mut quads, &mut line_buffer, width, height);
         self.draw_completion(&mut quads, &mut line_buffer, width, height);
         // Bottom Python console panel (above the status bar;
@@ -6902,6 +7822,10 @@ impl App {
                 return;
             }
         }
+        if self.prefs_open {
+            self.on_prefs_mouse_down(x, y);
+            return;
+        }
         if self.find_files.is_open() && (y as f32) < self.text_top {
             self.on_ff_mouse_down(x, y);
             return;
@@ -7086,8 +8010,45 @@ impl App {
 
     /// Enter: newline plus the current line's indent (plus one extra
     /// unit after a line ending in an opening bracket or `:`).
+    /// Effective `(tab_size, translate_to_spaces)` for a tab:
+    /// per-language `syntax_settings` override first, then
+    /// buffer-detected indentation (when enabled), then the
+    /// global settings.
+    fn effective_indent(&self, tab: &Tab) -> (u32, bool) {
+        let name = crate::goto::language_name(tab.language);
+        if let Some(setting) = self
+            .syntax_indent
+            .iter()
+            .find(|s| s.language.eq_ignore_ascii_case(name))
+        {
+            return (
+                setting.tab_size.unwrap_or(self.tab_size),
+                setting
+                    .translate_tabs_to_spaces
+                    .unwrap_or(self.translate_tabs_to_spaces),
+            );
+        }
+        if self.detect_indentation {
+            if let Some(detected) = detect_indent(&tab.editor) {
+                return detected;
+            }
+        }
+        (self.tab_size, self.translate_tabs_to_spaces)
+    }
+
+    /// The indent unit string for a tab (spaces of the effective
+    /// tab size, or a single tab character).
+    fn indent_unit_for(&self, tab: &Tab) -> String {
+        let (size, spaces) = self.effective_indent(tab);
+        if spaces {
+            " ".repeat(size.max(1) as usize)
+        } else {
+            "\t".to_string()
+        }
+    }
+
     fn insert_enter(&mut self) {
-        let unit = indent_unit(&self.active_tab().editor);
+        let unit = self.indent_unit_for(self.active_tab());
         let (indent, extra) = {
             let editor = &self.active_tab().editor;
             let head = editor.primary_selection().map_or(0, |s| s.head);
@@ -7100,7 +8061,7 @@ impl App {
             let extra = if content.trim_end().ends_with(['{', '(', '[', ':']) {
                 unit
             } else {
-                ""
+                String::new()
             };
             (indent, extra)
         };
@@ -7111,7 +8072,7 @@ impl App {
     /// Indents lines touched by the selections, or inserts one indent
     /// unit at carets.
     fn indent_selection(&mut self) {
-        let unit = indent_unit(&self.active_tab().editor);
+        let unit = self.indent_unit_for(self.active_tab());
         let editor = &self.active_tab().editor;
         let all_carets = editor
             .selections()
@@ -7119,7 +8080,7 @@ impl App {
             .iter()
             .all(|s| s.is_caret());
         if all_carets {
-            self.edit_active(|e| e.insert(unit));
+            self.edit_active(|e| e.insert(unit.as_str()));
             return;
         }
         let lines = touched_lines(editor);
@@ -7136,16 +8097,20 @@ impl App {
     /// Removes up to one indent unit from lines touched by the
     /// selections.
     fn dedent_selection(&mut self) {
+        let (tab_size, _) = self.effective_indent(self.active_tab());
         let editor = &self.active_tab().editor;
         let lines = touched_lines(editor);
         let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         for line in lines {
             let content = editor.buffer().line_content(line);
-            let remove = if let Some(rest) = content.strip_prefix('\t') {
-                let _ = rest;
+            let remove = if content.starts_with('\t') {
                 1
             } else {
-                content.chars().take_while(|c| *c == ' ').take(4).count()
+                content
+                    .chars()
+                    .take_while(|c| *c == ' ')
+                    .take(tab_size.max(1) as usize)
+                    .count()
             };
             if remove > 0 {
                 let at = editor.buffer().line_to_char(line);
@@ -7161,6 +8126,7 @@ impl App {
     /// logic consumes. With Cmd/Alt/Ctrl held, letters come from the
     /// physical key so macOS Option-layer characters (Opt+C = "ç")
     /// cannot disguise the intended letter.
+    /// (Named keys map via the free fn `key_kind_for_named`.)
     fn key_chord(&self, event: &winit::event::KeyEvent) -> KeyChord {
         let mut chord = KeyChord {
             cmd: self.modifiers.super_key(),
@@ -7194,22 +8160,7 @@ impl App {
                 }
                 KeyKind::Character(c)
             }
-            Key::Named(named) => match named {
-                NamedKey::Enter => KeyKind::Enter,
-                NamedKey::Escape => KeyKind::Escape,
-                NamedKey::Backspace => KeyKind::Backspace,
-                NamedKey::Delete => KeyKind::Delete,
-                NamedKey::ArrowLeft => KeyKind::ArrowLeft,
-                NamedKey::ArrowRight => KeyKind::ArrowRight,
-                NamedKey::ArrowUp => KeyKind::ArrowUp,
-                NamedKey::ArrowDown => KeyKind::ArrowDown,
-                NamedKey::Home => KeyKind::Home,
-                NamedKey::End => KeyKind::End,
-                NamedKey::Tab => KeyKind::Tab,
-                NamedKey::F12 => KeyKind::F12,
-                NamedKey::F11 => KeyKind::F11,
-                _ => KeyKind::Other,
-            },
+            Key::Named(named) => key_kind_for_named(named),
             _ => KeyKind::Other,
         };
         chord
@@ -7290,6 +8241,89 @@ impl App {
                 self.open_find_files(false);
             }
             return KeyOutcome::Handled;
+        }
+        // Preferences (Cmd+,), font zoom (Cmd++/Cmd+-/Cmd+0), and
+        // quality-of-life editor chords (join/select/delete line,
+        // insert line above/below, add cursor above/below, tab
+        // cycling Ctrl+Tab, Cmd+1..9 focus): checked like
+        // Cmd+Shift+F above (after user keybindings, from any
+        // overlay state) and dispatched through the command
+        // registry so palette/keybindings/macros share them.
+        // Cmd+1..9 focus a tab directly (no palette command).
+        if chord.cmd && !chord.alt && !chord.ctrl {
+            match chord.key {
+                KeyKind::Character(',') if !chord.shift => {
+                    self.dispatch_command(CommandAction::Preferences);
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::Character('+') | KeyKind::Character('=') => {
+                    self.dispatch_command(CommandAction::ZoomIn);
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::Character('-') | KeyKind::Character('_') => {
+                    self.dispatch_command(CommandAction::ZoomOut);
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::Character('0') if !chord.shift => {
+                    self.dispatch_command(CommandAction::ZoomReset);
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::Character('o') if !chord.shift => {
+                    self.dispatch_command(CommandAction::OpenFile);
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::Character('j') if !chord.shift => {
+                    self.dispatch_command(CommandAction::JoinLines);
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::Character('l') if !chord.shift => {
+                    self.dispatch_command(CommandAction::SelectLine);
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::Character('k') if chord.shift => {
+                    self.dispatch_command(CommandAction::DeleteLine);
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::Character(d) if !chord.shift && ('1'..='9').contains(&d) => {
+                    let idx = (d as usize).saturating_sub('1' as usize);
+                    if idx < self.tabs.len() {
+                        self.switch_tab(idx);
+                    }
+                    return KeyOutcome::Handled;
+                }
+                _ => {}
+            }
+        }
+        if chord.cmd && chord.alt && !chord.ctrl && !chord.shift {
+            match chord.key {
+                KeyKind::ArrowUp => {
+                    self.dispatch_command(CommandAction::AddCursorAbove);
+                    return KeyOutcome::Handled;
+                }
+                KeyKind::ArrowDown => {
+                    self.dispatch_command(CommandAction::AddCursorBelow);
+                    return KeyOutcome::Handled;
+                }
+                _ => {}
+            }
+        }
+        if chord.ctrl && !chord.cmd && !chord.alt && chord.key == KeyKind::Tab {
+            if chord.shift {
+                self.dispatch_command(CommandAction::PrevTab);
+            } else {
+                self.dispatch_command(CommandAction::NextTab);
+            }
+            return KeyOutcome::Handled;
+        }
+        if chord.key == KeyKind::Enter && chord.shift && !chord.alt {
+            if chord.cmd && !chord.ctrl {
+                self.dispatch_command(CommandAction::InsertLineBelow);
+                return KeyOutcome::Handled;
+            }
+            if chord.ctrl && !chord.cmd {
+                self.dispatch_command(CommandAction::InsertLineAbove);
+                return KeyOutcome::Handled;
+            }
         }
         // Cmd+T (new tab), Cmd+N (new window), Cmd+Shift+S (save as)
         // and Ctrl+S (save alias): winit fallback for the File-menu
@@ -7387,6 +8421,11 @@ impl App {
             && self.chord_guard.suppresses_press(&event.physical_key)
         {
             return KeyOutcome::Handled;
+        }
+        // The preferences panel owns the keyboard while open
+        // (Up/Down rows, Left/Right/Enter change, Esc closes).
+        if self.prefs_open {
+            return self.on_prefs_key(&chord);
         }
         if self.picker.is_open() {
             // Clipboard commands act on the picker input, not the
@@ -7721,7 +8760,9 @@ impl App {
             }
         }
 
-        if let Key::Named(named) = &event.logical_key {
+        if let Key::Named(named) = &event.logical_key
+            && should_handle_named_key(named)
+        {
             let page = {
                 let visible = (self.text_height / self.line_height().max(1.0)) as i32;
                 visible.max(1)
@@ -7870,16 +8911,82 @@ fn touched_lines(editor: &Editor) -> Vec<usize> {
     lines
 }
 
+/// Maps a winit named (non-character) key to the GUI-free
+/// [`KeyKind`] the overlay logic consumes. Space maps to
+/// `Character(' ')`: winit reports the spacebar as
+/// `NamedKey::Space`, not `Key::Character`, and treating it as a
+/// character is what lets overlay text fields (find bar, picker,
+/// ...) insert it.
+fn key_kind_for_named(named: &NamedKey) -> KeyKind {
+    match named {
+        NamedKey::Enter => KeyKind::Enter,
+        NamedKey::Escape => KeyKind::Escape,
+        NamedKey::Backspace => KeyKind::Backspace,
+        NamedKey::Delete => KeyKind::Delete,
+        NamedKey::ArrowLeft => KeyKind::ArrowLeft,
+        NamedKey::ArrowRight => KeyKind::ArrowRight,
+        NamedKey::ArrowUp => KeyKind::ArrowUp,
+        NamedKey::ArrowDown => KeyKind::ArrowDown,
+        NamedKey::Home => KeyKind::Home,
+        NamedKey::End => KeyKind::End,
+        NamedKey::Tab => KeyKind::Tab,
+        NamedKey::Space => KeyKind::Character(' '),
+        NamedKey::F12 => KeyKind::F12,
+        NamedKey::F11 => KeyKind::F11,
+        _ => KeyKind::Other,
+    }
+}
+
+/// Whether the editor's named-key match should handle `named`.
+/// Space is excluded: it carries text (`" "`) and must fall
+/// through to the plain-text insertion path below that match —
+/// entering the match at all returns Unhandled for unhandled
+/// named keys, which previously swallowed every spacebar press
+/// in the editor (letters are `Key::Character` and never enter
+/// the match, which is why only space was broken).
+fn should_handle_named_key(named: &NamedKey) -> bool {
+    !matches!(named, NamedKey::Space)
+}
+
 /// The indent unit the buffer uses: a tab if any line is tab-indented,
 /// otherwise four spaces.
-fn indent_unit(editor: &Editor) -> &'static str {
+/// Detects indentation from buffer content (Sublime-style):
+/// any tab-indented line means tabs; otherwise the most common
+/// leading-space run length (scan capped at the first 1000
+/// lines). Returns `(tab_size, translate_to_spaces)`, or `None`
+/// when the buffer shows no indentation to detect.
+fn detect_indent(editor: &Editor) -> Option<(u32, bool)> {
+    const MAX_SCAN_LINES: usize = 1000;
     let buffer = editor.buffer();
-    for line in 0..buffer.len_lines() {
-        if buffer.line_content(line).starts_with('\t') {
-            return "\t";
+    let mut saw_tab = false;
+    let mut counts = [0u32; 17];
+    let scan = buffer.len_lines().min(MAX_SCAN_LINES);
+    for line in 0..scan {
+        let content = buffer.line_content(line);
+        if content.starts_with('\t') {
+            saw_tab = true;
+        } else if content.starts_with(' ') {
+            let run = content.chars().take_while(|c| *c == ' ').count();
+            // Only count runs that actually indent non-blank text.
+            let rest_is_text = content[run..]
+                .chars()
+                .next()
+                .is_some_and(|c| c != ' ' && c != '\t');
+            if rest_is_text && (1..=16).contains(&run) {
+                counts[run] += 1;
+            }
         }
     }
-    "    "
+    if saw_tab {
+        return Some((crate::DEFAULT_TAB_SIZE, false));
+    }
+    let mut best: Option<(u32, u32)> = None;
+    for (run, count) in counts.iter().enumerate().skip(1) {
+        if *count > 0 && best.is_none_or(|(_, best_count)| *count > best_count) {
+            best = Some((run as u32, *count));
+        }
+    }
+    best.map(|(run, _)| (run, true))
 }
 
 impl ApplicationHandler<muda::MenuEvent> for App {
@@ -8041,8 +9148,15 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                 self.needs_redraw = true;
             }
             WindowEvent::CloseRequested => {
-                self.write_session();
-                event_loop.exit();
+                if self.confirm_quit() {
+                    self.write_session();
+                    event_loop.exit();
+                } else if let Some(window) = &self.window {
+                    // Quit was cancelled: keep the window alive.
+                    window.set_visible(true);
+                    window.focus_window();
+                    self.request_redraw();
+                }
             }
             WindowEvent::ThemeChanged(theme) => {
                 // macOS appearance switch (winit 0.30 on macOS):
@@ -8065,7 +9179,7 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                     self.chord_guard.on_release(&key.physical_key);
                 } else if key.state == ElementState::Pressed {
                     let outcome = self.on_key(&key);
-                    if matches!(outcome, KeyOutcome::Quit) {
+                    if matches!(outcome, KeyOutcome::Quit) && self.confirm_quit() {
                         self.write_session();
                         event_loop.exit();
                         return;
@@ -8417,6 +9531,90 @@ mod tests {
     }
 
     #[test]
+    fn spacebar_maps_to_character_and_falls_through_to_text_insert() {
+        // Regression: winit reports spacebar as NamedKey::Space.
+        // It must map to Character(' ') for overlay fields, and the
+        // editor's named-key match must not intercept it (that
+        // match returns Unhandled for unhandled named keys, which
+        // swallowed every space press before the text-insert path).
+        assert_eq!(
+            key_kind_for_named(&NamedKey::Space),
+            KeyKind::Character(' ')
+        );
+        assert!(!should_handle_named_key(&NamedKey::Space));
+        assert!(should_handle_named_key(&NamedKey::Enter));
+        assert_eq!(key_kind_for_named(&NamedKey::Enter), KeyKind::Enter);
+        assert_eq!(key_kind_for_named(&NamedKey::ArrowUp), KeyKind::ArrowUp);
+    }
+
+    #[test]
+    fn detect_indent_cases() {
+        use editor_core::Editor;
+        // Any tab-indented line means tabs.
+        assert_eq!(
+            detect_indent(&Editor::from_text("\tfoo\nbar\n\tbaz")),
+            Some((crate::DEFAULT_TAB_SIZE, false))
+        );
+        // Most common space run wins (2-space file).
+        assert_eq!(
+            detect_indent(&Editor::from_text("  a\n  b\n    c\nplain")),
+            Some((2, true))
+        );
+        // 4-space file (deeper levels do not outvote level 1).
+        assert_eq!(
+            detect_indent(&Editor::from_text("    a\n        b\n    c")),
+            Some((4, true))
+        );
+        // No indentation anywhere: nothing to detect.
+        assert_eq!(detect_indent(&Editor::from_text("abc\ndef")), None);
+        // Whitespace-only lines do not count.
+        assert_eq!(detect_indent(&Editor::from_text("   \nabc")), None);
+    }
+
+    #[test]
+    fn close_dialog_result_mapping_and_proceed_rules() {
+        use rfd::MessageDialogResult;
+        assert_eq!(
+            map_dialog_result(MessageDialogResult::Yes),
+            CloseChoice::Save
+        );
+        assert_eq!(
+            map_dialog_result(MessageDialogResult::No),
+            CloseChoice::Discard
+        );
+        assert_eq!(
+            map_dialog_result(MessageDialogResult::Cancel),
+            CloseChoice::Cancel
+        );
+        // Discard always proceeds; Cancel never does.
+        assert!(should_proceed_close(CloseChoice::Discard, None));
+        assert!(!should_proceed_close(CloseChoice::Cancel, None));
+        // Save proceeds only on an actual successful write.
+        let saved = SaveOutcome::Saved(PathBuf::from("/tmp/x.rs"));
+        assert!(should_proceed_close(CloseChoice::Save, Some(&saved)));
+        assert!(!should_proceed_close(
+            CloseChoice::Save,
+            Some(&SaveOutcome::Cancelled)
+        ));
+        assert!(!should_proceed_close(
+            CloseChoice::Save,
+            Some(&SaveOutcome::Failed(
+                PathBuf::from("/tmp/x.rs"),
+                "nope".into()
+            ))
+        ));
+        assert!(!should_proceed_close(CloseChoice::Save, None));
+    }
+
+    #[test]
+    fn dirty_tab_indices_picks_dirty_in_order() {
+        assert_eq!(dirty_tab_indices(&[]), Vec::<usize>::new());
+        assert_eq!(dirty_tab_indices(&[false, false]), Vec::<usize>::new());
+        assert_eq!(dirty_tab_indices(&[true]), vec![0]);
+        assert_eq!(dirty_tab_indices(&[false, true, false, true]), vec![1, 3]);
+    }
+
+    #[test]
     fn child_window_env_and_args() {
         assert!(!is_child_window_env(None));
         assert!(is_child_window_env(Some(std::ffi::OsStr::new("1"))));
@@ -8441,6 +9639,8 @@ mod tests {
         for (id, action) in [
             (MENU_NEW_TAB, CommandAction::NewTab),
             (MENU_NEW_WINDOW, CommandAction::NewWindow),
+            (MENU_OPEN_FILE, CommandAction::OpenFile),
+            (MENU_OPEN_FOLDER, CommandAction::OpenFolder),
             (MENU_SAVE_AS, CommandAction::SaveAs),
             ("menu.save", CommandAction::Save),
             ("menu.close_tab", CommandAction::CloseTab),

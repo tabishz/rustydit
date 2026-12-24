@@ -540,6 +540,96 @@ fn duplicate_lines_cases() {
 }
 
 #[test]
+fn delete_lines_cases() {
+    // Middle line.
+    let mut ed = editor("aa\nbb\ncc");
+    set_caret(&mut ed, 4);
+    assert!(ed.delete_lines());
+    assert_eq!(ed.text(), "aa\ncc");
+    assert_eq!(caret_at(&ed), 3);
+    assert!(ed.undo());
+    assert_eq!(ed.text(), "aa\nbb\ncc");
+
+    // Final line without trailing newline: no stray trailing newline.
+    let mut ed = editor("aa\nbb");
+    set_caret(&mut ed, 4);
+    assert!(ed.delete_lines());
+    assert_eq!(ed.text(), "aa");
+
+    // Final line with trailing newline.
+    let mut ed = editor("aa\nbb\n");
+    set_caret(&mut ed, 4);
+    assert!(ed.delete_lines());
+    assert_eq!(ed.text(), "aa\n");
+
+    // Whole buffer.
+    let mut ed = editor("aa\nbb");
+    ed.select_all();
+    assert!(ed.delete_lines());
+    assert_eq!(ed.text(), "");
+    assert_eq!(caret_at(&ed), 0);
+}
+
+#[test]
+fn insert_line_cases() {
+    // Below: new line carries indentation, caret after it.
+    let mut ed = editor("aa\n  bb\ncc");
+    set_caret(&mut ed, 5); // line 1 col 2
+    assert!(ed.insert_line_below());
+    assert_eq!(ed.text(), "aa\n  bb\n  \ncc");
+    assert_eq!(caret_at(&ed), 10);
+    assert!(ed.undo());
+    assert_eq!(ed.text(), "aa\n  bb\ncc");
+
+    // Above: new line carries indentation before the current line.
+    let mut ed = editor("aa\n  bb\ncc");
+    set_caret(&mut ed, 5);
+    assert!(ed.insert_line_above());
+    assert_eq!(ed.text(), "aa\n  \n  bb\ncc");
+    assert_eq!(caret_at(&ed), 5);
+
+    // Below the unterminated final line.
+    let mut ed = editor("aa\nbb");
+    set_caret(&mut ed, 4);
+    assert!(ed.insert_line_below());
+    assert_eq!(ed.text(), "aa\nbb\n");
+    assert_eq!(caret_at(&ed), 6);
+}
+
+#[test]
+fn add_cursor_and_select_lines_cases() {
+    let mut ed = editor("aaa\nb\nccc\nddd");
+    set_caret(&mut ed, 5); // line 1 col 1
+    assert!(ed.add_cursor_above());
+    assert_eq!(selections(&ed), [Selection::caret(1), Selection::caret(5)]);
+    // Primary moved to the new cursor: above again is a no-op at
+    // the first line, and below targets the existing caret.
+    assert!(!ed.add_cursor_above());
+    assert!(!ed.add_cursor_below());
+
+    // Walking downward from a single caret, one line per press.
+    let mut ed = editor("aaa\nb\nccc\nddd");
+    set_caret(&mut ed, 5); // line 1 col 1
+    assert!(ed.add_cursor_below());
+    assert!(ed.add_cursor_below());
+    assert!(!ed.add_cursor_below());
+    assert_eq!(
+        selections(&ed),
+        [
+            Selection::caret(5),
+            Selection::caret(7),
+            Selection::caret(11)
+        ]
+    );
+
+    // Select line expands to the full line incl. ending.
+    let mut ed = editor("aaa\nb\nccc");
+    set_caret(&mut ed, 5);
+    assert!(ed.select_lines());
+    assert_eq!(selections(&ed), [Selection::new(4, 6)]);
+}
+
+#[test]
 fn move_lines_cases() {
     let mut ed = editor("a\nb\nc");
     set_caret(&mut ed, 0);

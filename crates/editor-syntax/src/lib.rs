@@ -28,6 +28,7 @@ pub enum LanguageId {
     Rust,
     TypeScript,
     Tsx,
+    JavaScript,
     Python,
     Json,
     Markdown,
@@ -56,7 +57,9 @@ impl LanguageId {
     /// [`LanguageId::PlainText`].
     ///
     /// Recognized extensions: `rs` (Rust), `ts`/`mts`/`cts` (TypeScript),
-    /// `tsx`/`jsx` (Tsx), `py`/`pyw` (Python), `json` (Json),
+    /// `tsx`/`jsx` (Tsx), `js`/`mjs`/`cjs` (JavaScript; parsed with the
+    /// TypeScript grammar, which accepts plain JavaScript),
+    /// `py`/`pyw` (Python), `json` (Json),
     /// `md`/`markdown` (Markdown), `c`/`h` (C), `cpp`/`cc`/`cxx`/`hpp`/`hh`
     /// (Cpp; matching is case-insensitive, so `.C` also maps to C),
     /// `go` (Go), `html`/`htm` (Html), `css` (Css), `yaml`/`yml` (Yaml),
@@ -75,6 +78,11 @@ impl LanguageId {
             Self::TypeScript
         } else if ext.eq_ignore_ascii_case("tsx") || ext.eq_ignore_ascii_case("jsx") {
             Self::Tsx
+        } else if ext.eq_ignore_ascii_case("js")
+            || ext.eq_ignore_ascii_case("mjs")
+            || ext.eq_ignore_ascii_case("cjs")
+        {
+            Self::JavaScript
         } else if ext.eq_ignore_ascii_case("py") || ext.eq_ignore_ascii_case("pyw") {
             Self::Python
         } else if ext.eq_ignore_ascii_case("json") {
@@ -147,6 +155,7 @@ impl LanguageId {
             Self::Rust => "rs",
             Self::TypeScript => "ts",
             Self::Tsx => "tsx",
+            Self::JavaScript => "js",
             Self::Python => "py",
             Self::Json => "json",
             Self::Markdown => "md",
@@ -420,7 +429,9 @@ impl ParsedDocument {
 fn language_for(id: LanguageId) -> Option<tree_sitter::Language> {
     Some(match id {
         LanguageId::Rust => tree_sitter_rust::LANGUAGE.into(),
-        LanguageId::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        LanguageId::TypeScript | LanguageId::JavaScript => {
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
+        }
         LanguageId::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
         LanguageId::Python => tree_sitter_python::LANGUAGE.into(),
         LanguageId::Json => tree_sitter_json::LANGUAGE.into(),
@@ -455,7 +466,7 @@ fn build_queries(id: LanguageId) -> Result<Option<LangQueries>, String> {
             queries::rust_symbols(),
             queries::rust_folding(),
         ),
-        LanguageId::TypeScript | LanguageId::Tsx => (
+        LanguageId::TypeScript | LanguageId::JavaScript | LanguageId::Tsx => (
             queries::typescript_highlight(),
             queries::typescript_symbols(),
             queries::typescript_folding(),
@@ -588,7 +599,7 @@ fn queries_for(id: LanguageId) -> Option<&'static LangQueries> {
     static INI: OnceLock<Option<LangQueries>> = OnceLock::new();
     let cell = match id {
         LanguageId::Rust => &RUST,
-        LanguageId::TypeScript => &TYPESCRIPT,
+        LanguageId::TypeScript | LanguageId::JavaScript => &TYPESCRIPT,
         LanguageId::Tsx => &TSX,
         LanguageId::Python => &PYTHON,
         LanguageId::Json => &JSON,
@@ -834,6 +845,7 @@ mod tests {
             LanguageId::Rust,
             LanguageId::TypeScript,
             LanguageId::Tsx,
+            LanguageId::JavaScript,
             LanguageId::Python,
             LanguageId::Json,
             LanguageId::Markdown,
@@ -868,6 +880,15 @@ mod tests {
             LanguageId::TypeScript
         );
         assert_eq!(LanguageId::from_path(Path::new("x.tsx")), LanguageId::Tsx);
+        assert_eq!(
+            LanguageId::from_path(Path::new("x.js")),
+            LanguageId::JavaScript
+        );
+        assert_eq!(
+            LanguageId::from_path(Path::new("x.mjs")),
+            LanguageId::JavaScript
+        );
+        assert_eq!(LanguageId::from_extension("cjs"), LanguageId::JavaScript);
         assert_eq!(LanguageId::from_path(Path::new("x.py")), LanguageId::Python);
         assert_eq!(LanguageId::from_path(Path::new("x.json")), LanguageId::Json);
         assert_eq!(

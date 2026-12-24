@@ -47,7 +47,7 @@ impl std::error::Error for CliError {}
 /// Usage text printed for `--help` and for argument errors.
 pub fn usage() -> String {
     format!(
-        "RustEdit {}\n\nUSAGE:\n    RustEdit [OPTIONS] [FILE]...\n\n\
+        "Rustydit {}\n\nUSAGE:\n    Rustydit [OPTIONS] [FILE]...\n\n\
          Arguments:\n    \
          [FILE]...            Files to open (may be given more than once)\n\n\
          Options:\n    \

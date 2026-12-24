@@ -1,4 +1,4 @@
-//! Application shell library for RustEdit: CLI parsing, settings,
+//! Application shell library for Rustydit: CLI parsing, settings,
 //! the recent-files seed, and the launch-time plumbing around the UI.
 //!
 //! The binary (`main.rs`) is a thin wrapper: parse args, resolve the
@@ -34,10 +34,32 @@ pub use settings::Settings;
 
 use std::path::{Path, PathBuf};
 
-/// Working product name (PLAN.md: code uses the working title in one
-/// place until the editor is named). Keep in sync with
-/// `scripts/bundle-app.sh` and the bundle `Info.plist`.
-pub const APP_NAME: &str = "RustEdit";
+/// Product name. Keep in sync with `scripts/bundle-app.sh` and
+/// the bundle `Info.plist`.
+pub const APP_NAME: &str = "Rustydit";
+
+/// Legacy data-dir name before the RustEdit → Rustydit rename;
+/// used only by [`migrate_legacy_data_dir`].
+const LEGACY_APP_NAME: &str = "RustEdit";
+
+/// One-time data-dir migration for the rename: when the resolved
+/// `Rustydit` data dir does not exist yet but the legacy
+/// `RustEdit` sibling does, rename it over so settings, session,
+/// themes, and keybindings carry across. No-op in every other
+/// case (explicit `--config-dir` paths included). Called from
+/// the binary entry point only — never from `resolve_data_dir`
+/// or tests, which must stay side-effect free.
+pub fn migrate_legacy_data_dir(data_dir: &Path) {
+    if data_dir.file_name().is_some_and(|n| n != APP_NAME) {
+        return;
+    }
+    let Some(legacy) = data_dir.parent().map(|parent| parent.join(LEGACY_APP_NAME)) else {
+        return;
+    };
+    if legacy.is_dir() && !data_dir.exists() {
+        let _ = std::fs::rename(&legacy, data_dir);
+    }
+}
 
 /// Environment variable overriding the data directory (tests, portable
 /// installs). `--config-dir` on the CLI wins over it.
@@ -45,7 +67,7 @@ pub const DATA_DIR_ENV: &str = "RUSTEDIT_DATA_DIR";
 
 /// Resolve the per-user data directory: explicit override, else
 /// `$RUSTEDIT_DATA_DIR`, else the platform Application Support /
-/// config location (`~/Library/Application Support/RustEdit` on
+/// config location (`~/Library/Application Support/Rustydit` on
 /// macOS). Returns `None` when no home directory can be determined;
 /// callers then run with defaults and no persistence.
 pub fn resolve_data_dir(cli_override: Option<&Path>) -> Option<PathBuf> {

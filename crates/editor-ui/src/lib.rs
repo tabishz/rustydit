@@ -39,6 +39,7 @@ pub mod keybindings;
 pub mod macros;
 pub mod overlay;
 pub mod panels;
+pub mod prefs;
 pub mod pybridge;
 #[cfg(feature = "python")]
 pub mod python;
@@ -59,6 +60,52 @@ use std::path::{Path, PathBuf};
 /// Default editor font size in points (the long-standing UI
 /// default; [`run`] preserves Phase 1-3 behaviour with it).
 pub const DEFAULT_FONT_SIZE: f32 = 13.5;
+/// Default editor font family (loaded directly from Menlo.ttc for
+/// fast startup; see `load_font_system_for` in `app.rs`).
+pub const DEFAULT_FONT_FAMILY: &str = "Menlo";
+/// Default indent width (columns per indent level).
+pub const DEFAULT_TAB_SIZE: u32 = 4;
+/// Smallest accepted indent width.
+pub const MIN_TAB_SIZE: u32 = 1;
+/// Largest accepted indent width.
+pub const MAX_TAB_SIZE: u32 = 16;
+
+/// Per-language indentation override from `settings.json`
+/// (`syntax_settings`): applies to buffers whose language display
+/// name (see `goto::language_name`) matches `language`
+/// case-insensitively, e.g. `"python": {"tab_size": 4}`. Either
+/// field may be omitted to inherit the global setting.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SyntaxIndentSetting {
+    /// Language display name (e.g. `"Python"`, `"Rust"`).
+    pub language: String,
+    /// Indent width in columns (clamped to 1..=16 by sanitizing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_size: Option<u32>,
+    /// Whether Tab inserts spaces (true) or a tab character.
+    #[serde(
+        default,
+        rename = "translate_tabs_to_spaces",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub translate_tabs_to_spaces: Option<bool>,
+}
+
+impl SyntaxIndentSetting {
+    /// Sanitizing copy: trimmed language (empty drops the entry),
+    /// tab size clamped into range. `None` opts components stay.
+    pub fn sanitized(&self) -> Option<Self> {
+        let language = self.language.trim().to_string();
+        if language.is_empty() {
+            return None;
+        }
+        Some(SyntaxIndentSetting {
+            language,
+            tab_size: self.tab_size.map(|n| n.clamp(MIN_TAB_SIZE, MAX_TAB_SIZE)),
+            translate_tabs_to_spaces: self.translate_tabs_to_spaces,
+        })
+    }
+}
 /// Smallest accepted font size.
 pub const MIN_FONT_SIZE: f32 = 6.0;
 /// Largest accepted font size.
@@ -86,6 +133,20 @@ pub struct UiOptions {
     pub theme: String,
     /// Editor font size in points.
     pub font_size: f32,
+    /// Editor font family name (e.g. `"Menlo"`, `"SF Mono"`); falls
+    /// back to the platform monospace font when unavailable.
+    pub font_family: String,
+    /// Global indent width in columns (1..=16; see
+    /// [`SyntaxIndentSetting`] for per-language overrides).
+    pub tab_size: u32,
+    /// Global Tab behaviour: insert spaces (true) or a tab
+    /// character (false).
+    pub translate_tabs_to_spaces: bool,
+    /// Detect indentation from buffer content (Sublime-style)
+    /// when no per-language override applies.
+    pub detect_indentation: bool,
+    /// Per-language indentation overrides (`syntax_settings`).
+    pub syntax_indent: Vec<SyntaxIndentSetting>,
     /// Per-user data directory (`settings.json` lives in the shell;
     /// `keybindings.json`, `session.json`, and `themes/` are read
     /// from here). `None` disables file-backed customisation and
@@ -108,6 +169,11 @@ impl Default for UiOptions {
         UiOptions {
             theme: crate::theme::DEFAULT_THEME_NAME.to_string(),
             font_size: DEFAULT_FONT_SIZE,
+            font_family: DEFAULT_FONT_FAMILY.to_string(),
+            tab_size: DEFAULT_TAB_SIZE,
+            translate_tabs_to_spaces: true,
+            detect_indentation: true,
+            syntax_indent: Vec::new(),
             data_dir: None,
             recent_files: Vec::new(),
             child_window: false,
@@ -133,6 +199,19 @@ impl UiOptions {
             } else {
                 DEFAULT_FONT_SIZE
             },
+            font_family: sanitize_font_family(&self.font_family),
+            tab_size: if (MIN_TAB_SIZE..=MAX_TAB_SIZE).contains(&self.tab_size) {
+                self.tab_size
+            } else {
+                DEFAULT_TAB_SIZE
+            },
+            translate_tabs_to_spaces: self.translate_tabs_to_spaces,
+            detect_indentation: self.detect_indentation,
+            syntax_indent: self
+                .syntax_indent
+                .iter()
+                .filter_map(SyntaxIndentSetting::sanitized)
+                .collect(),
             data_dir: self.data_dir.clone(),
             recent_files: self.recent_files.clone(),
             child_window: self.child_window,
@@ -143,6 +222,16 @@ impl UiOptions {
     pub fn theme_is_auto(&self) -> bool {
         self.theme.trim().eq_ignore_ascii_case("auto")
     }
+}
+
+/// Sanitizes a font family setting: trimmed, non-empty, length
+/// capped; anything unusable falls back to [`DEFAULT_FONT_FAMILY`].
+pub fn sanitize_font_family(family: &str) -> String {
+    let trimmed = family.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_FONT_FAMILY.to_string();
+    }
+    trimmed.chars().take(64).collect()
 }
 
 /// Runs the editor event loop until the window is closed, with one
@@ -197,6 +286,22 @@ mod tests {
         let bad = UiOptions {
             theme: "  ".to_string(),
             font_size: f32::NAN,
+            font_family: "  ".to_string(),
+            tab_size: 0,
+            translate_tabs_to_spaces: false,
+            detect_indentation: false,
+            syntax_indent: vec![
+                SyntaxIndentSetting {
+                    language: "  python ".to_string(),
+                    tab_size: Some(99),
+                    translate_tabs_to_spaces: Some(true),
+                },
+                SyntaxIndentSetting {
+                    language: "   ".to_string(),
+                    tab_size: Some(2),
+                    translate_tabs_to_spaces: None,
+                },
+            ],
             data_dir: None,
             recent_files: Vec::new(),
             child_window: false,
@@ -204,15 +309,28 @@ mod tests {
         .sanitized();
         assert_eq!(bad.theme, "dracula");
         assert_eq!(bad.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(bad.font_family, DEFAULT_FONT_FAMILY);
+        assert_eq!(bad.tab_size, DEFAULT_TAB_SIZE);
+        assert_eq!(bad.syntax_indent.len(), 1, "blank language dropped");
+        assert_eq!(bad.syntax_indent[0].language, "python");
+        assert_eq!(bad.syntax_indent[0].tab_size, Some(MAX_TAB_SIZE));
 
         let ok = UiOptions {
             theme: "auto".to_string(),
             font_size: 20.0,
+            font_family: "SF Mono".to_string(),
+            tab_size: 2,
+            translate_tabs_to_spaces: false,
+            detect_indentation: true,
+            syntax_indent: Vec::new(),
             data_dir: None,
             recent_files: Vec::new(),
             child_window: true,
         }
         .sanitized();
+        assert_eq!(ok.font_family, "SF Mono");
+        assert_eq!(ok.tab_size, 2);
+        assert!(!ok.translate_tabs_to_spaces);
         assert_eq!(ok.theme, "auto");
         assert_eq!(ok.font_size, 20.0);
         assert!(ok.theme_is_auto());

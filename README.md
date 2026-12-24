@@ -1,9 +1,9 @@
-# RustEdit
+# Rustydit
 
 A fast, Sublime-inspired text editor in Rust for macOS (Apple Silicon),
 built with winit + wgpu + cosmic-text, a ropey-backed buffer, and
 tree-sitter syntax highlighting. See [PLAN.md](PLAN.md) for the design
-and phasing, and [TODO.md](TODO.md) for the feature list. `RustEdit`
+and phasing, and [TODO.md](TODO.md) for the feature list. `Rustydit`
 is the working title until the editor is named.
 
 ## Status
@@ -12,7 +12,7 @@ Phases 1–5 are implemented, including the real winit/wgpu window in
 `crates/editor-ui` (launching the binary opens the editor; it is no
 longer a stub). Phase 5 added a measured performance pass (below) and
 an opt-in embedded-Python console behind the `python` build feature;
-the shipped `target/RustEdit.app` from `scripts/bundle-app.sh` is the
+the shipped `target/Rustydit.app` from `scripts/bundle-app.sh` is the
 plain no-Python build (see "Bundling" and "Python Console").
 `editor-core` (buffer, selections, undo, search) and
 `editor-syntax` (tree-sitter grammars, highlight/symbol/folding
@@ -47,7 +47,7 @@ What's in the UI today:
   through the command registry; a live hot-exit session
   (`session.json` written by the UI, debounced and on quit,
   restoring tabs/dirty contents/carets/split); a native
-  macOS menu bar (RustEdit/File/Edit/View) via muda; file-based
+  macOS menu bar (Rustydit/File/Edit/View) via muda; file-based
   snippets (Tab-triggered expansion with `$1`..`$9` field
   tab-stops and `$0`); macros (record/playback of command
   and text-edit sequences, persisted to `macro.json`);
@@ -103,13 +103,13 @@ cargo run -p editor-app -- [FILE]...
 
 # Release build + .app bundle (see next section), then launch it
 scripts/bundle-app.sh
-open target/RustEdit.app
+open target/Rustydit.app
 ```
 
 Command-line usage:
 
 ```
-RustEdit [OPTIONS] [FILE]...
+Rustydit [OPTIONS] [FILE]...
 
   [FILE]...            Files to open (may be given more than once); a
                        directory argument instead sets the workspace
@@ -126,13 +126,13 @@ exist yet is still opened as a new-file target (a warning is printed).
 
 ```sh
 scripts/bundle-app.sh
-open target/RustEdit.app          # or: open "target/RustEdit.app" /path/to/file.rs
+open target/Rustydit.app          # or: open "target/Rustydit.app" /path/to/file.rs
 ```
 
 The script builds `editor-app` in release mode for the host target,
-assembles `target/RustEdit.app` (executable `RustEdit` in
+assembles `target/Rustydit.app` (executable `Rustydit` in
 `Contents/MacOS`, `Info.plist` with `CFBundleName`/`CFBundleExecutable`
-set to `RustEdit`, minimum macOS 14.0), and applies an ad-hoc
+set to `Rustydit`, minimum macOS 14.0), and applies an ad-hoc
 codesignature (`codesign --sign -`). Ad-hoc signing is enough to run
 the bundle on the build machine; it is **not** notarization and
 Gatekeeper will warn on other machines — a Developer ID identity and
@@ -144,7 +144,7 @@ bundle the linked `libpython` dylib relocatably under
 `Contents/Frameworks` (see "Python Console" below for the honest
 limits); any failure falls back to the plain no-Python build.
 
-Ship-gate state (Phase 5): the current `target/RustEdit.app` (46 MB)
+Ship-gate state (Phase 5): the current `target/Rustydit.app` (46 MB)
 was built with plain `scripts/bundle-app.sh` — **no Python shipped**.
 `otool -L` on the bundled binary shows only system frameworks (no
 `libpython`, no absolute pyenv paths, no `Contents/Frameworks`), and
@@ -158,7 +158,7 @@ under "Python Console").
 
 Settings and session live in the per-user data directory:
 
-- macOS: `~/Library/Application Support/RustEdit/`
+- macOS: `~/Library/Application Support/Rustydit/`
 - Override with `--config-dir <DIR>` or `$RUSTEDIT_DATA_DIR`
 
 `settings.json` (missing/invalid values fall back to built-in
@@ -175,7 +175,29 @@ changes apply on the next launch:
 ```
 
 `font_size` must be a finite number between 6 and 72 (the layout
-font and line height scale with it). `theme` is `"dark"`,
+font and line height scale with it). Indentation is controlled
+by `tab_size` (1–16 columns), `translate_tabs_to_spaces`
+(`true`: Tab inserts spaces; `false`: a tab character), and
+`detect_indentation` (default `true`: when a buffer's existing
+indentation is detectable — tab-indented lines, or a dominant
+space-run width — it wins over the global values). All three
+can also be changed live in the preferences panel (`Cmd+,`:
+the Tab size and Indent rows). Per-language overrides go in
+`syntax_settings`, matched by the language display name shown
+in the status bar and overriding detection and the globals:
+
+```json
+{
+  "tab_size": 2,
+  "syntax_settings": [
+    { "language": "python", "tab_size": 4 },
+    { "language": "rust", "translate_tabs_to_spaces": false }
+  ]
+}
+```
+
+Omitted fields in an override inherit the global value.
+`theme` is `"dark"`,
 `"light"`, `"auto"` (follows the macOS appearance, including live
 switches), a bundled Sublime theme name (below), or a custom
 colour-scheme name (below). When unset, the theme defaults to
@@ -207,14 +229,14 @@ theme of the same name):
 
 So dropping any Sublime Text `.tmTheme` or
 `.sublime-color-scheme` file into `<data dir>/themes/` (e.g.
-`~/Library/Application Support/RustEdit/themes/`) makes it
+`~/Library/Application Support/Rustydit/themes/`) makes it
 available by its file stem — in `settings.json` and in the
 **Select Theme...** picker. Sublime schemes contribute their
 `globals` (background, foreground, caret, selection, line
 highlight, gutter) and their scoped rules; the built-in dark or
 light base (by background luminance) supplies chrome colours and
 any scope the scheme does not mention. Scope selectors map to
-RustEdit's scope colours in this priority order: `comment`,
+Rustydit's scope colours in this priority order: `comment`,
 `string`, `constant.*`, `keyword`/`storage`, function names,
 type/class names (including tags), `variable`, `punctuation`.
 
@@ -516,7 +538,7 @@ and migrated on load.
 
 ### Native menus
 
-The macOS menu bar (via muda) has RustEdit (About, Quit),
+The macOS menu bar (via muda) has Rustydit (About, Quit),
 File (New Tab `Cmd+T`, New Window `Cmd+N`, Save `Cmd+S`,
 Save As... `Cmd+Shift+S`, Close Tab), Edit (Undo, Redo, Cut, Copy,
 Paste, Find, Find in Files), and View (Toggle Sidebar, Toggle

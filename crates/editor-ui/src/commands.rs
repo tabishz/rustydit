@@ -14,6 +14,11 @@ pub enum CommandAction {
     NewTab,
     /// Spawn a new editor window as a separate process (`Cmd+N`).
     NewWindow,
+    /// Open a file via the native picker (`Cmd+O`).
+    OpenFile,
+    /// Open a folder as the workspace via the native picker;
+    /// shows the sidebar file tree for it.
+    OpenFolder,
     /// Save the active tab (`Cmd+S`).
     Save,
     /// Save the active tab under a new path, via a save dialog
@@ -114,6 +119,36 @@ pub enum CommandAction {
     /// registered so the palette lists it; without the `python`
     /// feature it only shows a "not compiled in" notice.
     PythonConsole,
+    /// Open the preferences panel (`Cmd+,`): theme, font family,
+    /// and font size; changes apply live and persist.
+    Preferences,
+    /// Increase the font size by one point (`Cmd++`).
+    ZoomIn,
+    /// Decrease the font size by one point (`Cmd+-`).
+    ZoomOut,
+    /// Reset the font size to the startup value (`Cmd+0`).
+    ZoomReset,
+    /// Join the lines touched by each selection (`Cmd+J`).
+    JoinLines,
+    /// Delete the lines touched by each selection
+    /// (`Cmd+Shift+K`).
+    DeleteLine,
+    /// Insert a line below the touched lines (`Cmd+Shift+Enter`).
+    InsertLineBelow,
+    /// Insert a line above the touched lines (`Ctrl+Shift+Enter`).
+    InsertLineAbove,
+    /// Add a cursor on the line above the primary selection
+    /// (`Cmd+Alt+Up`).
+    AddCursorAbove,
+    /// Add a cursor on the line below the primary selection
+    /// (`Cmd+Alt+Down`).
+    AddCursorBelow,
+    /// Select the lines touched by each selection (`Cmd+L`).
+    SelectLine,
+    /// Activate the next tab (`Ctrl+Tab`).
+    NextTab,
+    /// Activate the previous tab (`Ctrl+Shift+Tab`).
+    PrevTab,
 }
 
 /// One palette entry: a stable id, its display name, and the action
@@ -140,6 +175,16 @@ pub const COMMANDS: &[Command] = &[
         id: "editor.new_window",
         name: "New Window",
         action: CommandAction::NewWindow,
+    },
+    Command {
+        id: "editor.open_file",
+        name: "Open File...",
+        action: CommandAction::OpenFile,
+    },
+    Command {
+        id: "editor.open_folder",
+        name: "Open Folder...",
+        action: CommandAction::OpenFolder,
     },
     Command {
         id: "editor.save",
@@ -376,6 +421,71 @@ pub const COMMANDS: &[Command] = &[
         name: "Python Console",
         action: CommandAction::PythonConsole,
     },
+    Command {
+        id: "editor.preferences",
+        name: "Preferences: Settings",
+        action: CommandAction::Preferences,
+    },
+    Command {
+        id: "editor.zoom_in",
+        name: "Zoom In",
+        action: CommandAction::ZoomIn,
+    },
+    Command {
+        id: "editor.zoom_out",
+        name: "Zoom Out",
+        action: CommandAction::ZoomOut,
+    },
+    Command {
+        id: "editor.zoom_reset",
+        name: "Zoom Reset",
+        action: CommandAction::ZoomReset,
+    },
+    Command {
+        id: "editor.join_lines",
+        name: "Join Lines",
+        action: CommandAction::JoinLines,
+    },
+    Command {
+        id: "editor.delete_line",
+        name: "Delete Line",
+        action: CommandAction::DeleteLine,
+    },
+    Command {
+        id: "editor.insert_line_below",
+        name: "Insert Line Below",
+        action: CommandAction::InsertLineBelow,
+    },
+    Command {
+        id: "editor.insert_line_above",
+        name: "Insert Line Above",
+        action: CommandAction::InsertLineAbove,
+    },
+    Command {
+        id: "editor.add_cursor_above",
+        name: "Add Cursor Above",
+        action: CommandAction::AddCursorAbove,
+    },
+    Command {
+        id: "editor.add_cursor_below",
+        name: "Add Cursor Below",
+        action: CommandAction::AddCursorBelow,
+    },
+    Command {
+        id: "editor.select_line",
+        name: "Select Line",
+        action: CommandAction::SelectLine,
+    },
+    Command {
+        id: "editor.next_tab",
+        name: "Next Tab",
+        action: CommandAction::NextTab,
+    },
+    Command {
+        id: "editor.prev_tab",
+        name: "Previous Tab",
+        action: CommandAction::PrevTab,
+    },
 ];
 
 /// All palette commands, in registry order.
@@ -463,6 +573,12 @@ mod tests {
         for (id, name, action) in [
             ("editor.new_tab", "New Tab", CommandAction::NewTab),
             ("editor.new_window", "New Window", CommandAction::NewWindow),
+            ("editor.open_file", "Open File...", CommandAction::OpenFile),
+            (
+                "editor.open_folder",
+                "Open Folder...",
+                CommandAction::OpenFolder,
+            ),
             ("editor.save_as", "Save As...", CommandAction::SaveAs),
             (
                 "editor.select_language",

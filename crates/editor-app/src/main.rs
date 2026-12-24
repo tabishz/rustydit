@@ -1,4 +1,4 @@
-//! RustEdit binary entry point (app shell).
+//! Rustydit binary entry point (app shell).
 //!
 //! Flow: parse CLI args → resolve the data directory → load
 //! settings and the recent-files seed → build
@@ -24,7 +24,7 @@ fn main() -> ExitCode {
     let cli = match CliArgs::parse(args) {
         Ok(cli) => cli,
         Err(err) => {
-            eprintln!("rustedit: {err}\n\n{}", editor_app::cli::usage());
+            eprintln!("rustydit: {err}\n\n{}", editor_app::cli::usage());
             return ExitCode::from(2);
         }
     };
@@ -33,17 +33,20 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if cli.version {
-        println!("RustEdit {}", env!("CARGO_PKG_VERSION"));
+        println!("Rustydit {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
 
     let data_dir = resolve_data_dir(cli.data_dir.as_deref());
+    if let Some(dir) = &data_dir {
+        editor_app::migrate_legacy_data_dir(dir);
+    }
     let (settings, recent_files) = match &data_dir {
         Some(dir) => {
             let settings = Settings::load(dir);
             if cli.data_dir.is_some() || std::env::var_os(editor_app::DATA_DIR_ENV).is_some() {
                 eprintln!(
-                    "rustedit: theme={} font_size={} (data dir {})",
+                    "rustydit: theme={} font_size={} (data dir {})",
                     settings.theme,
                     settings.font_size,
                     dir.display()
@@ -65,7 +68,7 @@ fn main() -> ExitCode {
         }
         None => {
             eprintln!(
-                "rustedit: no data directory available; running with defaults, no persistence"
+                "rustydit: no data directory available; running with defaults, no persistence"
             );
             (Settings::default(), Vec::new())
         }
@@ -74,6 +77,11 @@ fn main() -> ExitCode {
     let options = editor_ui::UiOptions {
         theme: settings.theme.clone(),
         font_size: settings.font_size,
+        font_family: settings.font_family.clone(),
+        tab_size: settings.tab_size,
+        translate_tabs_to_spaces: settings.translate_tabs_to_spaces,
+        detect_indentation: settings.detect_indentation,
+        syntax_indent: settings.syntax_settings.clone(),
         data_dir: data_dir.clone(),
         recent_files,
         // Cmd+N in an existing window spawns this process with
@@ -87,7 +95,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("rustedit: {err}");
+            eprintln!("rustydit: {err}");
             ExitCode::from(1)
         }
     }
@@ -97,6 +105,6 @@ fn main() -> ExitCode {
 /// target (new file), so this only warns.
 fn warn_if_missing(path: &Path) {
     if !path.exists() {
-        eprintln!("rustedit: {} does not exist yet (new file)", path.display());
+        eprintln!("rustydit: {} does not exist yet (new file)", path.display());
     }
 }

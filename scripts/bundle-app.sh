@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Build RustEdit in release mode and assemble target/RustEdit.app.
+# Build Rustydit in release mode and assemble target/Rustydit.app.
 #
 # Usage: scripts/bundle-app.sh
 #        RUSTEDIT_PYTHON=1 scripts/bundle-app.sh   # also embed CPython
-# Output: target/RustEdit.app (ad-hoc signed; no Developer ID needed
+# Output: target/Rustydit.app (ad-hoc signed; no Developer ID needed
 # for local development on the build machine).
 #
 # With RUSTEDIT_PYTHON=1 the build enables editor-app's `python`
@@ -16,7 +16,7 @@
 # message) so the .app always launches either way.
 set -euo pipefail
 
-APP_NAME="RustEdit"
+APP_NAME="Rustydit"
 BUNDLE_ID="com.rustedit.editor"
 MIN_SYSTEM="14.0"
 
@@ -68,6 +68,9 @@ assemble() {
   mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
   cp "$BIN" "$MACOS_DIR/$APP_NAME"
   chmod +x "$MACOS_DIR/$APP_NAME"
+  if [ -f "$ROOT/assets/icon/$APP_NAME.icns" ]; then
+    cp "$ROOT/assets/icon/$APP_NAME.icns" "$RESOURCES_DIR/$APP_NAME.icns"
+  fi
 
   cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -79,6 +82,8 @@ assemble() {
 	<key>CFBundleDisplayName</key>
 	<string>$APP_NAME</string>
 	<key>CFBundleExecutable</key>
+	<string>$APP_NAME</string>
+	<key>CFBundleIconFile</key>
 	<string>$APP_NAME</string>
 	<key>CFBundleIdentifier</key>
 	<string>$BUNDLE_ID</string>

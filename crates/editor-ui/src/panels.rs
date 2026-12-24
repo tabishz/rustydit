@@ -403,6 +403,11 @@ impl SidebarState {
         self.open
     }
 
+    /// Sets visibility explicitly (folder open shows the tree).
+    pub fn set_open(&mut self, open: bool) {
+        self.open = open;
+    }
+
     pub fn scroll_y(&self) -> f32 {
         self.scroll_y
     }
