@@ -35,6 +35,7 @@ pub mod findfiles;
 pub mod gitstatus;
 pub mod goto;
 pub mod index;
+pub mod ipc;
 pub mod jsonfmt;
 pub mod keybindings;
 pub mod macros;

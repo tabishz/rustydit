@@ -65,6 +65,63 @@ pub fn migrate_legacy_data_dir(data_dir: &Path) {
 /// installs). `--config-dir` on the CLI wins over it.
 pub const DATA_DIR_ENV: &str = "RUSTEDIT_DATA_DIR";
 
+/// Environment variable marking a process this shell itself
+/// spawned detached (the fresh primary, or a new window for a
+/// folder argument). Such a process runs the GUI directly instead
+/// of re-entering the forwarding logic, which would loop.
+pub const SPAWNED_ENV: &str = "RUSTEDIT_SPAWNED";
+
+/// What a `rustydit [FILE]...` invocation should do, given whether
+/// a primary instance is already running (see
+/// [`launch_mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchMode {
+    /// Run the GUI in this process (child windows and processes
+    /// this shell spawned detached).
+    RunGui,
+    /// Forward the file paths to the running primary window's IPC
+    /// socket and exit immediately. With no files this is a
+    /// focus-only request.
+    ForwardToPrimary,
+    /// Spawn a detached editor window process and exit.
+    /// `child_window` distinguishes a secondary window (a folder
+    /// opened while a primary runs — never touches the primary's
+    /// session) from a fresh primary (nothing was running — owns
+    /// the IPC socket and session from here on).
+    SpawnDetached { child_window: bool },
+}
+
+/// Decides the launch behaviour (pure; the socket probe that
+/// produces `primary_running` lives in `editor_ui::ipc`):
+///
+/// - child-window and self-spawned processes always run the GUI;
+/// - a folder argument always opens a NEW window (child when a
+///   primary is running, primary when none is);
+/// - file arguments (or none) forward to the running primary when
+///   one exists, else spawn a detached primary so the terminal
+///   prompt returns immediately, Sublime-`subl` style.
+pub fn launch_mode(
+    files: &[PathBuf],
+    is_child: bool,
+    already_spawned: bool,
+    primary_running: bool,
+) -> LaunchMode {
+    if is_child || already_spawned {
+        return LaunchMode::RunGui;
+    }
+    if files.iter().any(|p| p.is_dir()) {
+        return LaunchMode::SpawnDetached {
+            child_window: primary_running,
+        };
+    }
+    if primary_running {
+        return LaunchMode::ForwardToPrimary;
+    }
+    LaunchMode::SpawnDetached {
+        child_window: false,
+    }
+}
+
 /// Resolve the per-user data directory: explicit override, else
 /// `$RUSTEDIT_DATA_DIR`, else the platform Application Support /
 /// config location (`~/Library/Application Support/Rustydit` on
@@ -116,6 +173,51 @@ pub(crate) fn write_json_atomic<T: serde::Serialize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_mode_routes_files_folders_and_fresh_starts() {
+        use std::path::PathBuf;
+        let file = vec![PathBuf::from("a.rs")];
+        // `launch_mode` stats the paths, so the "folder" must exist.
+        let folder = vec![std::env::temp_dir()];
+        let mixed = vec![std::env::temp_dir(), PathBuf::from("a.rs")];
+        let none: Vec<PathBuf> = Vec::new();
+
+        // Files go to the running window as tabs; bare `rustydit`
+        // just focuses it.
+        assert_eq!(
+            launch_mode(&file, false, false, true),
+            LaunchMode::ForwardToPrimary
+        );
+        assert_eq!(
+            launch_mode(&none, false, false, true),
+            LaunchMode::ForwardToPrimary
+        );
+        // Nothing running: detached primary, prompt returns at once.
+        assert_eq!(
+            launch_mode(&file, false, false, false),
+            LaunchMode::SpawnDetached {
+                child_window: false
+            }
+        );
+        // A folder always opens a new window: child when a primary
+        // runs, primary when none does. Mixed args ride along.
+        assert_eq!(
+            launch_mode(&folder, false, false, true),
+            LaunchMode::SpawnDetached { child_window: true }
+        );
+        assert_eq!(
+            launch_mode(&mixed, false, false, false),
+            LaunchMode::SpawnDetached {
+                child_window: false
+            }
+        );
+        // Child windows and self-spawned processes run the GUI
+        // directly, whatever was asked for.
+        assert_eq!(launch_mode(&file, true, false, true), LaunchMode::RunGui);
+        assert_eq!(launch_mode(&folder, false, true, true), LaunchMode::RunGui);
+        assert_eq!(launch_mode(&none, true, true, false), LaunchMode::RunGui);
+    }
 
     #[test]
     fn cli_override_wins_over_env_and_default() {

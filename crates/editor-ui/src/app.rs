@@ -376,6 +376,16 @@ fn is_child_window_env(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some()
 }
 
+/// Events delivered to the winit loop from outside it: native-menu
+/// activations (muda, forwarded from its global handler) and
+/// file-open requests forwarded over the local IPC socket by
+/// another `rustydit` invocation (see [`crate::ipc`]).
+#[derive(Debug)]
+pub(crate) enum AppUserEvent {
+    Menu(muda::MenuEvent),
+    OpenPaths(Vec<PathBuf>),
+}
+
 /// CLI arguments for a spawned child window: no file args (the
 /// child opens one untitled tab), plus `--config-dir <dir>` when
 /// the parent has a data dir so settings/keybindings still load.
@@ -389,12 +399,19 @@ fn child_window_args(data_dir: Option<&Path>) -> Vec<std::ffi::OsString> {
 }
 
 /// Spawns a new editor window as a separate process running `exe`
-/// with [`crate::CHILD_WINDOW_ENV`] set. The child handle is waited
-/// on a background thread so a finished child cannot linger as a
-/// zombie in this (long-lived) parent. Errors are returned for the
-/// caller to show as a status notice — never a panic.
-fn spawn_child_window(exe: &Path, data_dir: Option<&Path>) -> std::io::Result<std::process::Child> {
-    std::process::Command::new(exe)
+/// with [`crate::CHILD_WINDOW_ENV`] set, opening `paths` (files
+/// and/or a folder) in it. The child handle is waited on a
+/// background thread by callers so a finished child cannot linger
+/// as a zombie in this (long-lived) parent. Errors are returned
+/// for the caller to show as a status notice — never a panic.
+fn spawn_child_window(
+    exe: &Path,
+    data_dir: Option<&Path>,
+    paths: &[PathBuf],
+) -> std::io::Result<std::process::Child> {
+    let mut command = std::process::Command::new(exe);
+    command.args(paths.iter().map(|p| p.as_os_str()));
+    command
         .args(child_window_args(data_dir))
         .env(crate::CHILD_WINDOW_ENV, "1")
         .spawn()
@@ -986,6 +1003,11 @@ struct App {
     /// Font-size `[-]`/`[+]` hitboxes from the last prefs draw.
     prefs_size_minus_rect: Option<(f32, f32, f32, f32)>,
     prefs_size_plus_rect: Option<(f32, f32, f32, f32)>,
+    /// Paths forwarded over IPC before the window finished
+    /// starting; drained into tabs in `resumed`.
+    pending_ipc_paths: Vec<PathBuf>,
+    /// Outcome text for the preferences "Terminal" install row.
+    terminal_cmd_status: Option<String>,
     tabs: Vec<Tab>,
     scale: f64,
     size_phys: (u32, u32),
@@ -1497,6 +1519,8 @@ impl App {
             prefs_row_rects: Vec::new(),
             prefs_size_minus_rect: None,
             prefs_size_plus_rect: None,
+            pending_ipc_paths: Vec::new(),
+            terminal_cmd_status: None,
             tabs: Vec::new(),
             scale: 1.0,
             size_phys: (0, 0),
@@ -5012,7 +5036,7 @@ impl App {
     /// never a panic.
     fn new_window(&mut self) {
         match std::env::current_exe() {
-            Ok(exe) => match spawn_child_window(&exe, self.data_dir.as_deref()) {
+            Ok(exe) => match spawn_child_window(&exe, self.data_dir.as_deref(), &[]) {
                 Ok(mut child) => {
                     // Reap the child without blocking the UI thread
                     // so it cannot linger as a zombie.
@@ -5028,6 +5052,55 @@ impl App {
             Err(e) => {
                 self.notice = Some(format!("Could not open new window: {e}"));
             }
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Spawns a new editor window process opening `paths` (used
+    /// when a folder arrives over IPC: folders always get their
+    /// own window, mirroring the CLI routing in `editor-app`).
+    /// Spawn failure is a status notice, never a panic.
+    fn spawn_window_for_paths(&mut self, paths: &[PathBuf]) {
+        match std::env::current_exe() {
+            Ok(exe) => match spawn_child_window(&exe, self.data_dir.as_deref(), paths) {
+                Ok(mut child) => {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    self.notice = Some("Opened new window".to_string());
+                }
+                Err(e) => {
+                    self.notice = Some(format!("Could not open new window: {e}"));
+                }
+            },
+            Err(e) => {
+                self.notice = Some(format!("Could not open new window: {e}"));
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Handles paths forwarded by another `rustydit` invocation
+    /// over the IPC socket: raises this window and opens each file
+    /// as a permanent tab ([`Self::open_permanent`] — an already
+    /// open file activates its tab instead of duplicating, and a
+    /// preview tab for the same file is promoted). A folder in the
+    /// batch spawns a new window for the whole batch (defensive:
+    /// the CLI routes folders to a new window before forwarding).
+    /// Requests arriving before the window finished starting are
+    /// queued and drained in `resumed`.
+    fn open_paths_from_ipc(&mut self, paths: Vec<PathBuf>) {
+        if !self.started {
+            self.pending_ipc_paths.extend(paths);
+            return;
+        }
+        self.focus_window();
+        if paths.iter().any(|p| p.is_dir()) {
+            self.spawn_window_for_paths(&paths);
+            return;
+        }
+        for path in &paths {
+            self.open_permanent(path);
         }
         self.needs_redraw = true;
     }
@@ -5835,6 +5908,16 @@ impl App {
             })
             .unwrap_or(0);
         self.prefs = crate::prefs::PrefsState::new(theme_index, font_index);
+        // The Terminal row shows whether the command is already
+        // installed (recomputed each open; cheap metadata checks).
+        self.terminal_cmd_status = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|home| {
+                std::env::current_exe()
+                    .ok()
+                    .map(|exe| crate::prefs::terminal_command_status(&home, &exe))
+            });
         self.prefs_open = true;
         self.picker.close();
         self.find_files.close();
@@ -5852,6 +5935,29 @@ impl App {
         } else {
             self.open_prefs();
         }
+    }
+
+    /// Installs the `rustydit` terminal command (the preferences
+    /// "Terminal" row): symlinks this executable into
+    /// `~/.local/bin/rustydit` and makes sure `~/.zshrc` puts
+    /// `~/.local/bin` on `PATH` (appended only when missing — see
+    /// [`crate::prefs::install_terminal_command`]). The outcome is
+    /// shown in the row itself; failures never panic.
+    fn install_terminal_command(&mut self) {
+        let outcome = (|| -> Result<String, String> {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+                .ok_or_else(|| "no HOME directory".to_string())?;
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("cannot locate own executable: {e}"))?;
+            crate::prefs::install_terminal_command(&home, &exe).map(|report| report.message())
+        })();
+        self.terminal_cmd_status = Some(match outcome {
+            Ok(message) => message,
+            Err(error) => format!("Install failed: {error}"),
+        });
+        self.needs_redraw = true;
     }
 
     /// Applies a +/- step to the focused preferences row (theme
@@ -5893,6 +5999,14 @@ impl App {
             }
             PrefRow::Whitespace => {
                 self.show_whitespaces = delta > 0;
+            }
+            PrefRow::TerminalCommand => {
+                // Action row, not a setting: activating it (Enter,
+                // Left/Right, or a click on the focused row)
+                // installs the terminal command. Nothing persists
+                // to settings.json.
+                self.install_terminal_command();
+                return;
             }
         }
         self.persist_all_settings();
@@ -5943,7 +6057,9 @@ impl App {
             KeyKind::ArrowLeft => self.apply_pref_delta(-1),
             KeyKind::ArrowRight => self.apply_pref_delta(1),
             KeyKind::Enter => {
-                if self.prefs.row == crate::prefs::PrefRow::Indentation
+                if self.prefs.row == crate::prefs::PrefRow::TerminalCommand {
+                    self.install_terminal_command();
+                } else if self.prefs.row == crate::prefs::PrefRow::Indentation
                     || self.prefs.row == crate::prefs::PrefRow::Whitespace
                 {
                     // Enter toggles the boolean on these rows.
@@ -6269,6 +6385,10 @@ impl App {
         } else {
             "Hidden"
         };
+        let terminal_value = self
+            .terminal_cmd_status
+            .clone()
+            .unwrap_or_else(|| "Press Enter to install `rustydit`".to_string());
         let default_attrs = self.default_attrs();
         let fg = Color::rgb(
             theme.foreground[0],
@@ -6377,6 +6497,23 @@ impl App {
                     scale,
                 );
                 self.prefs_size_plus_rect = Some((plus_x, ry, after_plus - plus_x, line_h));
+            } else if *row == crate::prefs::PrefRow::TerminalCommand {
+                // Action row: plain status text (no `< cycle >`
+                // chrome); Enter/click installs the command.
+                draw_segments(
+                    &mut self.font_system,
+                    &mut self.swash,
+                    line_buffer,
+                    &mut self.atlas,
+                    quads,
+                    &[(terminal_value.clone(), fg)],
+                    &default_attrs,
+                    value_x,
+                    ry,
+                    pw,
+                    line_h,
+                    None,
+                );
             } else {
                 let value = format!(
                     "< {} >",
@@ -6387,6 +6524,7 @@ impl App {
                         crate::prefs::PrefRow::Indentation => indent_value.as_str(),
                         crate::prefs::PrefRow::Whitespace => ws_value,
                         crate::prefs::PrefRow::FontSize => size_value.as_str(),
+                        crate::prefs::PrefRow::TerminalCommand => terminal_value.as_str(),
                     }
                 );
                 draw_segments(
@@ -11330,13 +11468,23 @@ fn detect_indent(editor: &Editor) -> Option<(u32, bool)> {
     best.map(|(run, _)| (run, true))
 }
 
-impl ApplicationHandler<muda::MenuEvent> for App {
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: muda::MenuEvent) {
-        // Native menu activations forwarded from muda's global
-        // handler through the winit proxy (see `run_editor`).
-        if self.dispatch_menu_event(event.id.as_ref()) {
-            event_loop.exit();
-            return;
+impl ApplicationHandler<AppUserEvent> for App {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppUserEvent) {
+        match event {
+            AppUserEvent::Menu(event) => {
+                // Native menu activations forwarded from muda's
+                // global handler through the winit proxy (see
+                // `run_editor`).
+                if self.dispatch_menu_event(event.id.as_ref()) {
+                    event_loop.exit();
+                    return;
+                }
+            }
+            AppUserEvent::OpenPaths(paths) => {
+                // Another `rustydit` invocation forwarding files
+                // to this (primary) window over the IPC socket.
+                self.open_paths_from_ipc(paths);
+            }
         }
         if self.needs_redraw {
             self.request_redraw();
@@ -11425,6 +11573,17 @@ impl ApplicationHandler<muda::MenuEvent> for App {
         if self.sidebar.is_open() {
             self.ensure_sidebar_entries();
             self.refresh_git();
+        }
+        // Paths forwarded by another invocation while the window
+        // was still starting open as tabs now (before the session
+        // latch below, so the snapshot includes them).
+        if !self.pending_ipc_paths.is_empty() {
+            let pending = std::mem::take(&mut self.pending_ipc_paths);
+            for path in &pending {
+                if !path.is_dir() {
+                    self.open_permanent(path);
+                }
+            }
         }
         // Latch the startup snapshot so the debounce does not
         // rewrite an identical session file just for launching;
@@ -11842,14 +12001,30 @@ pub fn run_editor(
 ) -> Result<(), Box<dyn std::error::Error>> {
     crate::timing::init();
     let mut app = App::new(paths, options);
-    // User-event loop for native-menu activations: muda's global
-    // handler forwards each MenuEvent through the proxy so the
-    // winit loop wakes and `user_event` dispatches it.
-    let event_loop = EventLoop::<muda::MenuEvent>::with_user_event().build()?;
+    // User-event loop for native-menu activations and IPC file
+    // forwards: muda's global handler forwards each MenuEvent
+    // through the proxy so the winit loop wakes and `user_event`
+    // dispatches it; the IPC listener thread sends forwarded
+    // paths the same way.
+    let event_loop = EventLoop::<AppUserEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     muda::MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
-        let _ = proxy.send_event(event);
+        let _ = proxy.send_event(AppUserEvent::Menu(event));
     })));
+    // Only the primary window listens for forwarded invocations:
+    // child windows (Cmd+N / folder launches) skip the socket so
+    // `rustydit <file>` always lands in the primary window. The
+    // listener thread is detached when the handle drops; the
+    // socket file it leaves behind is detected as stale (and
+    // replaced) by the next primary start.
+    if !app.child_window
+        && let Some(data_dir) = app.data_dir.clone()
+    {
+        let ipc_proxy = event_loop.create_proxy();
+        let _ipc_listener = crate::ipc::start_listener(&data_dir, move |paths| {
+            let _ = ipc_proxy.send_event(AppUserEvent::OpenPaths(paths));
+        });
+    }
     event_loop.run_app(&mut app)?;
     match app.setup_error {
         Some(message) => Err(message.into()),

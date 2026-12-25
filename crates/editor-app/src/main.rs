@@ -1,8 +1,13 @@
 //! Rustydit binary entry point (app shell).
 //!
-//! Flow: parse CLI args → resolve the data directory → load
-//! settings and the recent-files seed → build
-//! [`editor_ui::UiOptions`] → `editor_ui::run_with_options(...)`.
+//! Flow: parse CLI args → resolve the data directory →
+//! single-instance routing ([`editor_app::launch_mode`]: forward
+//! files to the running primary window over its IPC socket, open
+//! a folder in a new detached window process, or spawn a detached
+//! primary when nothing is running — all returning the terminal
+//! prompt immediately, Sublime-`subl` style) → load settings and
+//! the recent-files seed → build [`editor_ui::UiOptions`] →
+//! `editor_ui::run_with_options(...)`.
 //!
 //! Division of responsibilities (Phase 4): this shell owns CLI
 //! parsing, `settings.json`, and the recent-files seed. Live
@@ -15,7 +20,7 @@
 //! file. (`editor_app::Session`/`AutosaveHandle` remain as the
 //! format/seeding helpers and for their tests.)
 
-use editor_app::{CliArgs, Session, Settings, resolve_data_dir};
+use editor_app::{CliArgs, LaunchMode, Session, Settings, launch_mode, resolve_data_dir};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -40,6 +45,49 @@ fn main() -> ExitCode {
     let data_dir = resolve_data_dir(cli.data_dir.as_deref());
     if let Some(dir) = &data_dir {
         editor_app::migrate_legacy_data_dir(dir);
+    }
+    // Single-instance routing (see `launch_mode`): child windows
+    // and processes this shell spawned detached run the GUI
+    // directly; everyone else forwards files to the running
+    // primary, spawns a detached new window for a folder, or
+    // spawns a detached primary when nothing is running — each
+    // returning the prompt immediately. Spawn failures fall
+    // through to running the GUI in this process.
+    let mut force_child_window = false;
+    let is_child = std::env::var_os(editor_ui::CHILD_WINDOW_ENV).is_some();
+    let already_spawned = std::env::var_os(editor_app::SPAWNED_ENV).is_some();
+    if !is_child
+        && !already_spawned
+        && let Some(dir) = &data_dir
+    {
+        let primary_running = editor_ui::ipc::is_primary_running(dir);
+        match launch_mode(&cli.files, false, false, primary_running) {
+            LaunchMode::RunGui => {}
+            LaunchMode::ForwardToPrimary => {
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let paths = editor_ui::ipc::absolutize_paths(&cli.files, &cwd);
+                if editor_ui::ipc::forward_paths(dir, &paths) {
+                    return ExitCode::SUCCESS;
+                }
+                // The primary died between probe and send: fall
+                // back to a detached primary window.
+                match spawn_detached_window(&cli, false) {
+                    Ok(_) => return ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("rustydit: could not launch editor ({err}); opening here");
+                    }
+                }
+            }
+            LaunchMode::SpawnDetached { child_window } => {
+                match spawn_detached_window(&cli, child_window) {
+                    Ok(_) => return ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("rustydit: could not launch window ({err}); opening here");
+                        force_child_window = child_window;
+                    }
+                }
+            }
+        }
     }
     let (settings, recent_files) = match &data_dir {
         Some(dir) => {
@@ -89,7 +137,7 @@ fn main() -> ExitCode {
         // RUSTEDIT_CHILD_WINDOW=1: the UI then skips live-session
         // restore and never writes session.json, so two windows
         // cannot clobber one session file.
-        child_window: std::env::var_os(editor_ui::CHILD_WINDOW_ENV).is_some(),
+        child_window: force_child_window || std::env::var_os(editor_ui::CHILD_WINDOW_ENV).is_some(),
     };
     let result = editor_ui::run_with_options(cli.files.iter(), options);
 
@@ -100,6 +148,39 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Spawns a detached editor window running this executable with
+/// the CLI's files (and `--config-dir`, when given), marked
+/// [`editor_app::SPAWNED_ENV`] so it runs the GUI directly instead
+/// of forwarding again; `child_window` additionally sets
+/// [`editor_ui::CHILD_WINDOW_ENV`] for a secondary window. The
+/// child gets its own process group and null stdio: the terminal
+/// prompt returns immediately (`subl` style) and closing the
+/// terminal does not SIGHUP the editor. The caller does not wait;
+/// the child is reparented to launchd, which reaps it.
+fn spawn_detached_window(
+    cli: &CliArgs,
+    child_window: bool,
+) -> std::io::Result<std::process::Child> {
+    let exe = std::env::current_exe()?;
+    let mut command = std::process::Command::new(exe);
+    command.args(&cli.files);
+    if let Some(dir) = &cli.data_dir {
+        command.arg("--config-dir");
+        command.arg(dir);
+    }
+    command.env(editor_app::SPAWNED_ENV, "1");
+    if child_window {
+        command.env(editor_ui::CHILD_WINDOW_ENV, "1");
+    }
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    command.spawn()
 }
 
 /// A CLI-named path that does not exist yet is still a legitimate open

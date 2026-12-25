@@ -53,10 +53,10 @@ if [ "${RUSTEDIT_PYTHON:-0}" = "1" ]; then
   fi
 fi
 
-# Workspace version for the bundle metadata (fall back to 0.1.0).
+# Workspace version for the bundle metadata (fall back to 0.1.1).
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 if [ -z "$VERSION" ]; then
-  VERSION="0.1.0"
+  VERSION="0.1.1"
 fi
 
 APP_DIR="$ROOT/target/$APP_NAME.app"
