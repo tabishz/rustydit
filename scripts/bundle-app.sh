@@ -3,8 +3,10 @@
 #
 # Usage: scripts/bundle-app.sh
 #        RUSTEDIT_PYTHON=1 scripts/bundle-app.sh   # also embed CPython
-# Output: target/Rustydit.app (ad-hoc signed; no Developer ID needed
-# for local development on the build machine).
+# Output: target/Rustydit.app. Signing: ad-hoc by default (fine for
+# local development); set CODESIGN_IDENTITY to a Developer ID
+# Application identity for a hardened-runtime, timestamped signature
+# suitable for notarization (see scripts/make-dmg.sh).
 #
 # With RUSTEDIT_PYTHON=1 the build enables editor-app's `python`
 # feature (PyO3; PYO3_PYTHON taken from `python3` on PATH) and then
@@ -104,9 +106,16 @@ assemble() {
 EOF
 }
 
+SIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+
 sign() {
-  echo "==> ad-hoc codesigning $APP_DIR"
-  codesign --force --deep --sign - "$APP_DIR"
+  if [ "$SIGN_IDENTITY" = "-" ]; then
+    echo "==> ad-hoc codesigning $APP_DIR"
+    codesign --force --deep --sign - "$APP_DIR"
+  else
+    echo "==> codesigning $APP_DIR with '$SIGN_IDENTITY' (hardened runtime)"
+    codesign --force --deep --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_DIR"
+  fi
   codesign --verify --deep --strict "$APP_DIR"
 }
 
@@ -149,7 +158,7 @@ embed_libpython() {
   fi
   # Sign the dylib itself; the final --deep bundle signature below
   # then covers the executable and the rewritten load commands.
-  codesign --force --sign - "$FRAMEWORKS_DIR/$libname"
+  codesign --force --sign "$SIGN_IDENTITY" "$FRAMEWORKS_DIR/$libname"
 }
 
 if [ "$PYTHON_ENABLED" = "1" ]; then

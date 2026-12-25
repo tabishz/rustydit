@@ -2,9 +2,9 @@
 
 A fast, Sublime-inspired text editor in Rust for macOS (Apple Silicon),
 built with winit + wgpu + cosmic-text, a ropey-backed buffer, and
-tree-sitter syntax highlighting. See [PLAN.md](PLAN.md) for the design
-and phasing, and [TODO.md](TODO.md) for the feature list. `Rustydit`
-is the working title until the editor is named.
+tree-sitter syntax highlighting. The original Phase 1–5 plan is
+complete; development continues in small batches (folding, grid
+splits, compare, clipboard/focus fixes, sidebar sizing, packaging).
 
 ## Status
 
@@ -21,22 +21,39 @@ queries) are in place, as is the app shell in `crates/editor-app`
 
 What's in the UI today:
 
-- Tabs, open/save/save-all, dirty indicators, find & replace bar
-  (`Cmd+F` / `Cmd+Alt+F`), auto-close/auto-indent, syntax
-  highlighting for 22 languages (Rust, TypeScript, TSX, Python,
-  JSON, Markdown, C, C++, Go, HTML, CSS, YAML, TOML, Bash/Zsh,
-  SQL, PHP, Java, C#, Lua, Groovy, PowerShell, and INI/conf),
-  and a status bar (line/col, syntax, encoding, dirty state,
-  git branch).
+- Tabs (preview tabs on single click from the sidebar, permanent
+  on double-click/re-click; middle-click closes), open/save/
+  save-all, dirty indicators, find & replace bar (`Cmd+F` /
+  `Cmd+Alt+F`, seeded from a single-line selection; clicking
+  back into the text moves keyboard focus to the editor while
+  the bar stays visible), auto-close/auto-indent, indent
+  guides and a Reindent command, code folding (gutter markers,
+  Toggle Fold / Fold All / Unfold All), word wrap (Toggle Word
+  Wrap), syntax highlighting for 23 languages (Rust, TypeScript,
+  TSX, JavaScript, Python, JSON, Markdown, C, C++, Go, HTML,
+  CSS, YAML, TOML, Bash/Zsh, SQL, PHP, Java, C#, Lua, Groovy,
+  PowerShell, and INI/conf), line-ending conversion (palette
+  commands and a status-bar LF/CRLF picker), and a status bar
+  (line/col, syntax, encoding, line endings, git branch — the
+  language/encoding/ending/branch segments are clickable
+  pickers anchored at the bottom).
 - Multiple cursors (`Cmd+D` next occurrence, `Cmd+K, Cmd+D` skip,
   `Cmd+Shift+L` split into lines), Goto Anything (`Cmd+P`, with
   `@` symbols, `:` line, `#` word), Goto line (`Ctrl+G`), Goto
   Symbol in File (`Cmd+R`), and the Command Palette
   (`Cmd+Shift+P`, one registry in `crates/editor-ui/src/commands.rs`).
-- Sidebar file tree (`Cmd+K, Cmd+B`), minimap, and 50/50 split
-  panes (`Cmd+Alt+Backslash`; Cmd+click a tab opens it in the
-  other pane). A directory launch argument sets the workspace
-  root (sidebar + index); otherwise the first file's parent is used.
+- Sidebar file tree (`Cmd+K, Cmd+B`): opens by default when a
+  workspace folder is present, drag its divider to resize
+  (double-click resets; width and open/closed state persist in
+  the session). Minimap, and grid split panes — rows of
+  equal-width columns via the Split Pane Right / Split Pane
+  Down / Close Pane commands (`Cmd+Alt+Backslash` toggles
+  to/from a two-pane split; Cmd+click a tab, sidebar file, or
+  Goto result opens it in another pane; the same file can
+  occupy several panes). A directory launch argument sets the
+  workspace root (sidebar + index); the root is persisted in
+  the session and restored on relaunch (falling back to the
+  first file's parent only when no folder was ever opened).
 - Phase 4 customisation (wired end-to-end): `settings.json`
   `theme`/`font_size` are handed to the UI (`editor_ui::UiOptions`
   via `run_with_options`) and actually drive theme selection and
@@ -46,7 +63,8 @@ What's in the UI today:
   events) and custom colour-scheme files; user `keybindings.json` remapping
   through the command registry; a live hot-exit session
   (`session.json` written by the UI, debounced and on quit,
-  restoring tabs/dirty contents/carets/split); a native
+  restoring tabs/dirty contents/carets/split, sidebar
+  state/width, and the workspace root); a native
   macOS menu bar (Rustydit/File/Edit/View) via muda; file-based
   snippets (Tab-triggered expansion with `$1`..`$9` field
   tab-stops and `$0`); macros (record/playback of command
@@ -66,7 +84,10 @@ What's in the UI today:
   "Prettify JSON" palette command (whole buffer or selection,
   one undoable edit), and git markers in the sidebar (M/A/D/?…)
   plus the branch in the status bar via the system `git` CLI
-  (degrades silently outside a repo).
+  (degrades silently outside a repo), **Compare Two Files...**
+  side-by-side diff shading (`editor.compare_files`), and a
+  right-click context menu in the editor (Cut/Copy/Paste/
+  Select All, selection-aware).
 - Phase 5 performance pass (measured on this M4, release build;
   instrumentation via `RUSTEDIT_TIMING=1`, which logs `font_load_ms`,
   `window_created_ms`, and `first_frame_ms` to stderr): startup to
@@ -131,12 +152,26 @@ open target/Rustydit.app          # or: open "target/Rustydit.app" /path/to/file
 
 The script builds `editor-app` in release mode for the host target,
 assembles `target/Rustydit.app` (executable `Rustydit` in
-`Contents/MacOS`, `Info.plist` with `CFBundleName`/`CFBundleExecutable`
-set to `Rustydit`, minimum macOS 14.0), and applies an ad-hoc
-codesignature (`codesign --sign -`). Ad-hoc signing is enough to run
-the bundle on the build machine; it is **not** notarization and
-Gatekeeper will warn on other machines — a Developer ID identity and
-notarization are a Phase 5 packaging task (see PLAN.md).
+`Contents/MacOS`, the bundled `assets/icon/Rustydit.icns`, and an
+`Info.plist` with `CFBundleName`/`CFBundleExecutable` set to
+`Rustydit`, minimum macOS 14.0), and codesigns it — ad-hoc
+(`codesign --sign -`) by default, which is enough to run the bundle
+on the build machine but is **not** notarization: Gatekeeper will
+warn on other machines. Set `CODESIGN_IDENTITY` to a Developer ID
+Application identity and the bundle is signed with the hardened
+runtime + timestamp instead, ready for notarization:
+
+```sh
+scripts/make-dmg.sh   # downloadable Rustydit.dmg (see below)
+```
+
+Packaging a distributable archive: `scripts/make-dmg.sh` builds the
+`.app`, stages it with an `/Applications` shortcut and a README,
+and writes a compressed `target/Rustydit.dmg`, then verifies the
+image checksum and signature. With `NOTARY_PROFILE` set (and a
+Developer ID identity) it also submits the DMG to Apple for
+notarization and staples the ticket. `SKIP_BUILD=1` reuses an
+existing `.app`; `OUT=<path>` overrides the output path.
 
 With `RUSTEDIT_PYTHON=1` the script instead builds with
 `--features python` (`PYO3_PYTHON=$(which python3)`) and tries to
@@ -144,7 +179,7 @@ bundle the linked `libpython` dylib relocatably under
 `Contents/Frameworks` (see "Python Console" below for the honest
 limits); any failure falls back to the plain no-Python build.
 
-Ship-gate state (Phase 5): the current `target/Rustydit.app` (46 MB)
+Ship-gate state (Phase 5): the current `target/Rustydit.app` (~49 MB)
 was built with plain `scripts/bundle-app.sh` — **no Python shipped**.
 `otool -L` on the bundled binary shows only system frameworks (no
 `libpython`, no absolute pyenv paths, no `Contents/Frameworks`), and
@@ -522,15 +557,22 @@ leaves either the old or the new complete file.
   ],
   "active_tab": 0,
   "split": {"left": 0, "right": 1, "focus_right": true},
+  "sidebar_open": true,
+  "sidebar_width": 340.0,
+  "workspace_root": "/abs/project",
   "saved_at_unix": 1735689600
 }
 ```
 
 `contents` holds the full unsaved text only for dirty tabs
 (`null` = reload from `path`); `caret` is the primary caret char
-index; `split` is the pane pair or `null`. On startup with **no
+index; `split` is the pane pair or `null`; `sidebar_open` /
+`sidebar_width` are the tree's visibility and width;
+`workspace_root` is the opened folder (persisted only when
+explicitly chosen — see Limitations). On startup with **no
 CLI file arguments**, tabs (including dirty contents, marked
-dirty), the active tab, and the split are restored. CLI file
+dirty), the active tab, the split, the sidebar state, and the
+workspace root (when the folder still exists) are restored. CLI file
 arguments take precedence — session tabs are ignored for that
 run, but the recent-files list is kept and updated. The
 pre-Phase-4 shell format (`buffers` with `carets`) is still read
@@ -539,28 +581,36 @@ and migrated on load.
 ### Native menus
 
 The macOS menu bar (via muda) has Rustydit (About, Quit),
-File (New Tab `Cmd+T`, New Window `Cmd+N`, Save `Cmd+S`,
-Save As... `Cmd+Shift+S`, Close Tab), Edit (Undo, Redo, Cut, Copy,
-Paste, Find, Find in Files), and View (Toggle Sidebar, Toggle
-Split Editor, Goto Anything), dispatching the same commands as
-the palette. Standard menu accelerators (e.g. Cmd+S) are attached
-to those items; note they are handled by the menu before
-`keybindings.json` can remap the same chords. The same chords
-(`Cmd+T`, `Cmd+N`, `Cmd+Shift+S`) are also handled by winit as a
-fallback if the menu ever fails to build, and `Ctrl+S` works as a
-save alias (`Cmd+S` stays primary). Saving an untitled buffer (or
-Save As) opens a native save dialog; every save outcome — saved,
-cancelled, or the write error — is reported in the status bar.
-Clicking the language name in the status bar (or the palette
-**Select Language...**) opens the language picker, which sets the
-active tab's syntax language.
+File (New Tab `Cmd+T`, New Window `Cmd+N`, Open... `Cmd+O`,
+Open Folder..., Save `Cmd+S`, Save As... `Cmd+Shift+S`,
+Save All, Close Tab), Edit (Undo, Redo, Cut, Copy, Paste,
+Find, Find in Files), and View (Toggle Sidebar `Cmd+B`,
+Toggle Split Editor `Cmd+Alt+Backslash`, Zoom In/Out/Reset
+`Cmd+=` / `Cmd+-` / `Cmd+0`, Goto Anything `Cmd+P`, Python
+Console), dispatching the same commands as the palette.
+Standard menu accelerators (e.g. Cmd+S) are attached to those
+items; note they are handled by the menu before
+`keybindings.json` can remap the same chords. Clipboard menu
+actions (Cut/Copy/Paste) are routed to the focused field, so
+they act on the find bar / picker input while one is focused
+instead of the buffer behind it. The same chords (`Cmd+T`,
+`Cmd+N`, `Cmd+Shift+S`) are also handled by winit as a
+fallback if the menu ever fails to build, and `Ctrl+S` works
+as a save alias (`Cmd+S` stays primary). Saving an untitled
+buffer (or Save As) opens a native save dialog; every save
+outcome — saved, cancelled, or the write error — is reported
+in the status bar. Clicking the language, encoding, line-
+ending, or branch segment in the status bar (or the palette's
+**Select Language...**) opens the matching bottom-anchored
+picker.
 
 ## Known limitations
 
-- **Settings apply at launch only** (no live reload), and only
-  global settings exist: per-syntax and per-project
-  `settings.json` layers from PLAN.md Phase 4 are not implemented
-  (per-project *themes* under `.editor/themes/` do work).
+- **Settings apply at launch only** (no live reload of
+  `settings.json` edits; the preferences panel's own fields
+  apply live), and there is no per-project `settings.json`
+  layer. Per-language indent overrides (`syntax_settings`) and
+  per-project *themes* under `.editor/themes/` do work.
 - **Spellcheck limits**: hunspell affix flags are ignored (no
   affix expansion), checking is a capped synchronous pass on
   edit (buffers over 512 KB skipped), code files are checked
@@ -593,29 +643,32 @@ active tab's syntax language.
 - **Menu accelerators win over `keybindings.json`** for the
   standard chords attached to menu items (Cmd+S/W/Z/X/C/V/F/P…),
   since macOS handles them in the menu before winit sees the key.
-- **No preview tabs, folding UI, or word wrap**: tabs stay open once
-  opened; `editor-syntax` computes folding ranges but the UI does not
-  consume them (no collapse/expand), and text layout uses
-  `Wrap::None` (long lines scroll horizontally). Current-line
-  highlight does work.
-- **Indent**: auto-indent after brackets/colons and a crude
-  tab-vs-4-spaces indent unit exist, but there are no indent guides
-  and no reindent command.
-- **Join lines** is implemented in `editor-core` only — no palette
-  command or keybinding in the UI (duplicate/move/sort are wired).
-- **Line endings/encoding**: trim-trailing-whitespace on save and
-  verbatim CRLF preservation work; there are no LF↔CRLF conversion
-  commands and no transcoding of non-UTF-8 files on open.
-- **Find in Files folder scope**: searches the workspace root only
-  ("folder = workspace root for v1"); arbitrary-folder search is not
-  wired. Binary/oversize/non-UTF-8 files are skipped in search, but
-  the editor open path has no binary-file refusal message.
-- **Layout limits**: splits are a single 50/50 two-pane layout — no
-  arbitrary rows/columns. Tab Multi-Select is
-  Cmd+click-a-tab only ("lite"); sidebar/Goto modifier-click to a new
-  pane is not wired. There is no in-app Open Folder command/dialog:
-  pass a directory as a CLI argument (or `open` the `.app` with one)
-  to set the workspace root.
+- **Folding/wrap limits**: fold state is pruned when edits remove
+  or shift ranges (no shift-tracking — a fold on an edited block
+  can vanish); word wrap breaks greedily by character, so wide
+  CJK characters measure as one column, and display rows are
+  rebuilt per edit while wrap is on. Fold state, wrap mode, and
+  grids beyond a single row of two panes are not persisted
+  (the session stores only a legacy 1×2 split).
+- **Indent**: guides render at each line's indent stops and
+  Reindent is a heuristic brace-balance pass (Python: block-edge
+  keywords); unusual literals or brace-heavy code inside
+  strings/comments can miscount a level.
+- **Line endings/encoding**: LF↔CRLF conversion commands and a
+  status-bar ending picker exist, as does per-tab transcoding
+  on open (UTF-8 default, BOM-sniffed UTF-16, Latin-1/ASCII;
+  switchable in the Encoding picker and applied on save).
+  Mixed-ending files keep their mixed endings until converted.
+- **Find in Files scope**: searches the workspace root or an
+  arbitrary folder chosen in the panel; binary/oversize/non-
+  UTF-8 files are skipped in search. On open, binary files are
+  refused with a notice; files over 8 MB open unhighlighted
+  (parsing/folding skipped) to stay responsive.
+- **Layout limits**: panes form an equal-share grid (rows of
+  equal-width columns) — no draggable pane dividers or uneven
+  splits. The same file in several panes shares one buffer and
+  one caret/selection. Sidebar folder expansion state is not
+  persisted: every launch starts with all folders collapsed.
 - **Windows are process-per-window**: Cmd+N / File > New Window
   spawns a new editor process (not a second in-process window —
   the app uses one winit event loop / one window, and sharing one
@@ -626,20 +679,22 @@ active tab's syntax language.
   its own tabs, keybindings state, and background index. Closing
   the child discards its session entirely (no restore on next
   launch from that window).
-- **`.js` files get no highlighting**: extension mapping sends `.js`
-  to PlainText (`jsx` maps to TSX, `ts` to TypeScript); all other
-  listed language families have grammars.
-- **Autocomplete**: kind shown as a short text label (`fn`, `struct`,
-  `var`, …), not an icon; snippets are not autocomplete candidates
-  (Tab-trigger expansion and the Insert Snippet picker instead),
-  though F12 definition peek from the popup works.
+- **Autocomplete**: kind shown as a short coloured text chip
+  (`fn`, `struct`, `var`, …), not a graphical icon. Snippets are
+  popup candidates alongside symbols; F12 definition peek from
+  the popup works.
 - **Large-file edit cost (pre-existing)**: highlighting re-runs over
   the whole buffer per edit (~190 ms/edit measured on a 1 MB buffer
   in the Phase 5 perf pass); the clone-cost fix does not change that.
 - **Font fallback tradeoff**: the fast direct-Menlo load holds only
   Menlo's faces, so CJK/emoji/rare symbols show as missing-glyph
   boxes instead of system-font fallback (see Status).
-- **Ad-hoc signing only** (see above); no icon yet, no notarization.
+- **Ad-hoc signing by default**: `scripts/make-dmg.sh` produces a
+  distributable DMG, but with the default ad-hoc identity it is not
+  notarized (downloaders get the Gatekeeper first-launch prompt
+  described in the DMG's README). A Developer ID identity +
+  `NOTARY_PROFILE` produce the notarized build; the bundled icon
+  (`assets/icon/Rustydit.icns`) is included either way.
 - **Python console distribution**: the shipped v1 `.app` has no
   Python at all (plain `scripts/bundle-app.sh` build; enable with
   `RUSTEDIT_PYTHON=1`). The opt-in Python build links
