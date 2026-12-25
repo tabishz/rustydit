@@ -71,15 +71,15 @@ pub const DATA_DIR_ENV: &str = "RUSTEDIT_DATA_DIR";
 /// macOS). Returns `None` when no home directory can be determined;
 /// callers then run with defaults and no persistence.
 pub fn resolve_data_dir(cli_override: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = cli_override {
-        if !dir.as_os_str().is_empty() {
-            return Some(dir.to_path_buf());
-        }
+    if let Some(dir) = cli_override
+        && !dir.as_os_str().is_empty()
+    {
+        return Some(dir.to_path_buf());
     }
-    if let Ok(dir) = std::env::var(DATA_DIR_ENV) {
-        if !dir.trim().is_empty() {
-            return Some(PathBuf::from(dir));
-        }
+    if let Ok(dir) = std::env::var(DATA_DIR_ENV)
+        && !dir.trim().is_empty()
+    {
+        return Some(PathBuf::from(dir));
     }
     let home = std::env::var_os("HOME")?;
     let home = PathBuf::from(home);

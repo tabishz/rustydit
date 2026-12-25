@@ -370,11 +370,11 @@ pub fn search_files(root: &Path, options: &FindFilesOptions) -> SearchResults {
         return results;
     }
     // Validate the regex once, up front (empty-buffer probe).
-    if options.regex {
-        if let Err(e) = Buffer::from_text("").regex_find_all(&options.pattern) {
-            results.error = Some(e.to_string());
-            return results;
-        }
+    if options.regex
+        && let Err(e) = Buffer::from_text("").regex_find_all(&options.pattern)
+    {
+        results.error = Some(e.to_string());
+        return results;
     }
     for path in collect_search_files(root, options) {
         if results.total_matches >= MAX_TOTAL_MATCHES {

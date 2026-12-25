@@ -654,7 +654,7 @@ fn run_query(query: &tree_sitter::Query, tree: &tree_sitter::Tree, bytes: &[u8])
     let mut matches = cursor.matches(query, tree.root_node(), bytes);
     let mut out = Vec::new();
     while let Some(m) = matches.next() {
-        for cap in m.captures {
+        for cap in m.captures() {
             out.push(Capture {
                 pattern_index: m.pattern_index,
                 capture_index: cap.index,

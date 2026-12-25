@@ -794,13 +794,12 @@ impl FindBarState {
     /// Re-syncs the current index to the editor's primary selection
     /// without recomputing matches (caret movement while searching).
     pub fn sync_current_to_selection(&mut self, editor: &Editor) {
-        if let Some(sel) = editor.primary_selection() {
-            if !sel.is_caret() {
-                if let Some(idx) = self.matches.iter().position(|m| *m == sel.range()) {
-                    self.current = Some(idx);
-                    return;
-                }
-            }
+        if let Some(sel) = editor.primary_selection()
+            && !sel.is_caret()
+            && let Some(idx) = self.matches.iter().position(|m| *m == sel.range())
+        {
+            self.current = Some(idx);
+            return;
         }
         if self.current.is_some_and(|i| i >= self.matches.len()) {
             self.current = None;

@@ -276,10 +276,10 @@ impl CompletionState {
     /// to the best candidate). Empty candidates close the popup.
     /// A successful show clears any dismissal for other word starts.
     pub fn show(&mut self, tab: usize, range: Range<usize>, candidates: Vec<CompletionCandidate>) {
-        if let Some(start) = self.dismissed_start {
-            if start != range.start {
-                self.dismissed_start = None;
-            }
+        if let Some(start) = self.dismissed_start
+            && start != range.start
+        {
+            self.dismissed_start = None;
         }
         self.tab = Some(tab);
         self.prefix_range = Some(range);

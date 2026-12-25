@@ -11,26 +11,26 @@ default = []
 python = ["dep:pyo3"]
 
 [dependencies]
-# winit 0.30: last stable line with the ApplicationHandler API on this
-# toolchain (`cargo add` offered 0.30.13; 0.31 is still pre-release).
+# winit 0.30: latest stable line (0.30.13); 0.31 is still pre-release
+# (0.31.0-beta.5 at audit time), so stable stays on the 0.30 line.
 winit = "0.30"
-# wgpu 26 (resolved 26.0.1): current stable; async request_adapter/
-# request_device are driven with pollster::block_on during setup only.
-wgpu = "26"
-# cosmic-text 0.17 (resolved 0.17.2): `cargo add` offered "0.17.0" as the
-# latest compatible line for rustc 1.99 here (0.18.x was not offered).
-cosmic-text = "0.17"
+# wgpu 31: current stable; async request_adapter/request_device are
+# driven with pollster::block_on during setup only.
+wgpu = "31"
+# cosmic-text 0.19: current stable.
+cosmic-text = "0.19"
 # Direct fontdb/sys-locale access for the Phase 5 direct-Menlo font
 # load (FontSystem::new_with_locale_and_db without the system scan);
-# both already in the tree via cosmic-text at these versions.
+# fontdb must match cosmic-text 0.19's own fontdb 0.23 (the Database
+# type is shared), so it cannot float to the newer 0.24 line.
 fontdb = "0.23"
 sys-locale = "0.3"
-pollster = "0.4"
+pollster = "1.0"
 arboard = "3"
 editor-core = { path = "../editor-core" }
 editor-syntax = { path = "../editor-syntax" }
 nucleo-matcher = "0.3"
-ignore = "0.4.30"
+ignore = "0.4.35"
 # JSON prettify command (Phase 3); preserve_order keeps object keys
 # as written instead of serde_json's default BTreeMap sorting.
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
@@ -40,6 +40,6 @@ muda = "0.22"
 # default). No "extension-module" feature: this binary embeds the
 # interpreter and links libpython, discovered at build time via
 # PYO3_PYTHON/python3-config (see scripts/bundle-app.sh).
-pyo3 = { version = "0.30", optional = true }
-rfd = "0.17.2"
-plist = "1.8.0"
+pyo3 = { version = "0.30.1", optional = true }
+rfd = "0.18.0"
+plist = "1.11.0"

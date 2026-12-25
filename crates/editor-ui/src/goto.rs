@@ -38,10 +38,10 @@ pub fn workspace_root_for_paths(paths: &[PathBuf]) -> Option<PathBuf> {
         }
     }
     for p in paths {
-        if let Some(parent) = p.parent() {
-            if !parent.as_os_str().is_empty() {
-                return Some(parent.to_path_buf());
-            }
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            return Some(parent.to_path_buf());
         }
     }
     None
@@ -168,15 +168,15 @@ pub fn parse_goto_query(text: &str) -> GotoQuery {
     if let Some((file, sym)) = text.split_once('@') {
         return symbols_query(Some(file.to_string()), sym);
     }
-    if let Some((file, tail)) = text.rsplit_once(':') {
-        if let Some(line) = parse_line_suffix(tail) {
-            return GotoQuery {
-                mode: GotoMode::Line,
-                query: file.to_string(),
-                file_part: Some(file.to_string()),
-                line: Some(line),
-            };
-        }
+    if let Some((file, tail)) = text.rsplit_once(':')
+        && let Some(line) = parse_line_suffix(tail)
+    {
+        return GotoQuery {
+            mode: GotoMode::Line,
+            query: file.to_string(),
+            file_part: Some(file.to_string()),
+            line: Some(line),
+        };
     }
     GotoQuery {
         mode: GotoMode::Files,
@@ -188,15 +188,15 @@ pub fn parse_goto_query(text: &str) -> GotoQuery {
 
 fn symbols_query(file_part: Option<String>, rest: &str) -> GotoQuery {
     // `name@symbol:line` bonus form: peel a trailing :digits line.
-    if let Some((sym, tail)) = rest.rsplit_once(':') {
-        if let Some(line) = parse_line_suffix(tail) {
-            return GotoQuery {
-                mode: GotoMode::Symbols,
-                query: sym.to_string(),
-                file_part,
-                line: Some(line),
-            };
-        }
+    if let Some((sym, tail)) = rest.rsplit_once(':')
+        && let Some(line) = parse_line_suffix(tail)
+    {
+        return GotoQuery {
+            mode: GotoMode::Symbols,
+            query: sym.to_string(),
+            file_part,
+            line: Some(line),
+        };
     }
     GotoQuery {
         mode: GotoMode::Symbols,
@@ -450,10 +450,10 @@ fn symbol_candidates(ctx: &GotoContext<'_>, q: &GotoQuery) -> Vec<GotoCandidate>
         if Some(&s.path) == ctx.current_file.as_ref() {
             continue; // already covered by the current-file group
         }
-        if let Some(files) = &wanted_files {
-            if !files.contains(&s.path) {
-                continue;
-            }
+        if let Some(files) = &wanted_files
+            && !files.contains(&s.path)
+        {
+            continue;
         }
         cands.push(GotoCandidate {
             label: s.name.clone(),

@@ -213,25 +213,25 @@ fn autosave_loop(receiver: Receiver<Session>, data_dir: PathBuf, interval: Durat
         match receiver.recv_timeout(interval) {
             Ok(session) => latest = Some(session),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(session) = &mut latest {
-                    if let Err(err) = session.save(&data_dir) {
-                        eprintln!(
-                            "rustedit: autosave to {} failed: {err}",
-                            Session::path_in(&data_dir).display()
-                        );
-                    }
+                if let Some(session) = &mut latest
+                    && let Err(err) = session.save(&data_dir)
+                {
+                    eprintln!(
+                        "rustedit: autosave to {} failed: {err}",
+                        Session::path_in(&data_dir).display()
+                    );
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    if let Some(session) = &mut latest {
-        if let Err(err) = session.save(&data_dir) {
-            eprintln!(
-                "rustedit: final session save to {} failed: {err}",
-                Session::path_in(&data_dir).display()
-            );
-        }
+    if let Some(session) = &mut latest
+        && let Err(err) = session.save(&data_dir)
+    {
+        eprintln!(
+            "rustedit: final session save to {} failed: {err}",
+            Session::path_in(&data_dir).display()
+        );
     }
 }
 

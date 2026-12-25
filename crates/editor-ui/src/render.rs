@@ -203,7 +203,7 @@ impl Atlas {
     /// the atlas filled up mid-frame — never mid-frame, which would
     /// invalidate UVs of quads already emitted for that frame.
     pub fn reset(&mut self) {
-        for px in self.pixels.chunks_exact_mut(4) {
+        for px in self.pixels.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[0, 0, 0, 0]);
         }
         // Reserved white texel at (0,0) for solid rects.
@@ -420,12 +420,13 @@ impl Gpu {
     pub fn new(
         window: std::sync::Arc<winit::window::Window>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let surface = instance.create_surface(window.clone())?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         }))?;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -434,6 +435,8 @@ impl Gpu {
                 required_limits: wgpu::Limits::default(),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
+                default_queue: wgpu::QueueDescriptor { label: None },
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
             }))?;
 
         let size = window.inner_size();
@@ -446,7 +449,7 @@ impl Gpu {
         let format = caps
             .formats
             .iter()
-            .find(|f| !f.is_srgb())
+            .find(|f| !f.has_srgb_suffix())
             .copied()
             .unwrap_or(caps.formats[0]);
         let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
@@ -461,6 +464,7 @@ impl Gpu {
             height: size.height.max(1),
             present_mode,
             alpha_mode: caps.alpha_modes[0],
+            color_space: wgpu::SurfaceColorSpace::Auto,
             view_formats: Vec::new(),
             desired_maximum_frame_latency: 2,
         };
@@ -479,6 +483,7 @@ impl Gpu {
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -552,8 +557,8 @@ impl Gpu {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("quad pipeline layout"),
-            bind_group_layouts: &[&bind_group_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("quad pipeline"),
@@ -562,7 +567,7 @@ impl Gpu {
                 module: &shader,
                 entry_point: Some("vs"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: 32,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &[
@@ -582,7 +587,7 @@ impl Gpu {
                             format: wgpu::VertexFormat::Float32x4,
                         },
                     ],
-                }],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -620,8 +625,8 @@ impl Gpu {
                 mask: !0,
                 alpha_to_coverage_enabled: false,
             },
-            multiview: None,
             cache: None,
+            multiview_mask: None,
         });
 
         Ok(Self {
@@ -659,13 +664,13 @@ impl Gpu {
             return;
         }
         let frame = match self.surface.get_current_texture() {
-            Ok(f) => f,
-            Err(wgpu::SurfaceError::Timeout) => return,
-            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
+            wgpu::CurrentSurfaceTexture::Success(f)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
                 return;
             }
-            Err(_) => return,
+            _ => return,
         };
 
         // Upload only the dirty texel rect (rows are strided by the
@@ -732,6 +737,7 @@ impl Gpu {
                     },
                 })],
                 depth_stencil_attachment: None,
+                multiview_mask: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
@@ -760,7 +766,7 @@ impl Gpu {
             }
         }
         self.queue.submit(std::iter::once(encoder.finish()));
-        frame.present();
+        self.queue.present(frame);
     }
 }
 

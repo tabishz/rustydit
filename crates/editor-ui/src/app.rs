@@ -216,11 +216,11 @@ impl Tab {
             None => (String::new(), crate::encoding::Encoding::Utf8),
         };
         let mut editor = Editor::from_text(&disk_text);
-        if let Some(contents) = &saved.contents {
-            if *contents != disk_text {
-                let len = disk_text.chars().count();
-                editor.apply_edits(vec![(0..len, contents.clone())], None);
-            }
+        if let Some(contents) = &saved.contents
+            && *contents != disk_text
+        {
+            let len = disk_text.chars().count();
+            editor.apply_edits(vec![(0..len, contents.clone())], None);
         }
         editor.set_selection(Selection::caret(saved.caret));
         Self {
@@ -700,7 +700,11 @@ struct LineInfo {
 /// `Renderer` that rasterises each physical glyph through the swash
 /// cache into the atlas and emits a textured quad.
 struct GlyphRenderer<'a> {
-    font_system: &'a mut FontSystem,
+    // Raw pointer, not `&mut`: cosmic-text 0.19's `Buffer::render`
+    // takes `&mut FontSystem` alongside `&mut renderer`, so a borrow
+    // held here would double-borrow. The pointee outlives every
+    // renderer (callers own it across the render call).
+    font_system: *mut FontSystem,
     cache: &'a mut SwashCache,
     atlas: &'a mut Atlas,
     quads: &'a mut Quads,
@@ -715,7 +719,10 @@ impl Renderer for GlyphRenderer<'_> {
     }
 
     fn glyph(&mut self, glyph: PhysicalGlyph, color: Color) {
-        let Some(image) = self.cache.get_image(self.font_system, glyph.cache_key) else {
+        // SAFETY: see the field note — the caller keeps the
+        // FontSystem alive and unmoved for the whole render call.
+        let font_system = unsafe { &mut *self.font_system };
+        let Some(image) = self.cache.get_image(font_system, glyph.cache_key) else {
             return;
         };
         let placement = image.placement;
@@ -742,8 +749,13 @@ impl Renderer for GlyphRenderer<'_> {
                         self.atlas.put_color(x, y, w, h, &image.data);
                     }
                     SwashContent::SubpixelMask => {
-                        let alpha: Vec<u8> =
-                            image.data.chunks_exact(3).map(|triple| triple[1]).collect();
+                        let alpha: Vec<u8> = image
+                            .data
+                            .as_chunks::<3>()
+                            .0
+                            .iter()
+                            .map(|triple| triple[1])
+                            .collect();
                         self.atlas.put_mask(x, y, w, h, &alpha);
                     }
                     _ => {
@@ -802,12 +814,12 @@ fn draw_segments(
     height: f32,
     collect: Option<&mut Vec<GlyphBound>>,
 ) -> f32 {
-    line_buffer.set_size(font_system, Some(width.max(1.0)), Some(height.max(1.0)));
+    line_buffer.set_size(Some(width.max(1.0)), Some(height.max(1.0)));
     let spans: Vec<(&str, Attrs)> = segments
         .iter()
         .map(|(text, color)| (text.as_str(), default_attrs.clone().color(*color)))
         .collect();
-    line_buffer.set_rich_text(font_system, spans, default_attrs, Shaping::Advanced, None);
+    line_buffer.set_rich_text(spans, default_attrs, Shaping::Advanced, None);
     let mut laid_width = 0.0f32;
     if let Some(bounds) = collect {
         for run in line_buffer.layout_runs() {
@@ -827,14 +839,14 @@ fn draw_segments(
         }
     }
     let mut renderer = GlyphRenderer {
-        font_system,
+        font_system: font_system as *mut FontSystem,
         cache,
         atlas,
         quads,
         origin_x: x,
         origin_y: y_top,
     };
-    line_buffer.render(&mut renderer, Color::rgb(255, 255, 255));
+    line_buffer.render(font_system, &mut renderer, Color::rgb(255, 255, 255));
     laid_width
 }
 
@@ -843,7 +855,6 @@ fn draw_segments(
 /// highlight rects can be queued before the glyphs that sit on them.
 #[allow(clippy::too_many_arguments)]
 fn shape_segments(
-    font_system: &mut FontSystem,
     line_buffer: &mut Buffer,
     segments: &[(String, Color)],
     default_attrs: &Attrs,
@@ -851,12 +862,12 @@ fn shape_segments(
     height: f32,
     bounds: &mut Vec<GlyphBound>,
 ) -> f32 {
-    line_buffer.set_size(font_system, Some(width.max(1.0)), Some(height.max(1.0)));
+    line_buffer.set_size(Some(width.max(1.0)), Some(height.max(1.0)));
     let spans: Vec<(&str, Attrs)> = segments
         .iter()
         .map(|(text, color)| (text.as_str(), default_attrs.clone().color(*color)))
         .collect();
-    line_buffer.set_rich_text(font_system, spans, default_attrs, Shaping::Advanced, None);
+    line_buffer.set_rich_text(spans, default_attrs, Shaping::Advanced, None);
     let mut laid_width = 0.0f32;
     bounds.clear();
     for run in line_buffer.layout_runs() {
@@ -877,21 +888,21 @@ fn shape_segments(
 fn render_shaped(
     font_system: &mut FontSystem,
     cache: &mut SwashCache,
-    line_buffer: &Buffer,
+    line_buffer: &mut Buffer,
     atlas: &mut Atlas,
     quads: &mut Quads,
     x: f32,
     y_top: f32,
 ) {
     let mut renderer = GlyphRenderer {
-        font_system,
+        font_system: font_system as *mut FontSystem,
         cache,
         atlas,
         quads,
         origin_x: x,
         origin_y: y_top,
     };
-    line_buffer.render(&mut renderer, Color::rgb(255, 255, 255));
+    line_buffer.render(font_system, &mut renderer, Color::rgb(255, 255, 255));
 }
 
 /// X offset (relative to line origin) of a byte index in a line, from
@@ -1638,20 +1649,10 @@ impl App {
     fn probe_char_width(&mut self) -> f32 {
         let metrics = self.metrics();
         let mut buffer = Buffer::new_empty(metrics);
-        buffer.set_wrap(&mut self.font_system, Wrap::None);
-        buffer.set_size(
-            &mut self.font_system,
-            Some(1000.0),
-            Some(metrics.line_height),
-        );
+        buffer.set_wrap(Wrap::None);
+        buffer.set_size(Some(1000.0), Some(metrics.line_height));
         let attrs = self.default_attrs();
-        buffer.set_text(
-            &mut self.font_system,
-            "MMMMMMMMMM",
-            &attrs,
-            Shaping::Advanced,
-            None,
-        );
+        buffer.set_text("MMMMMMMMMM", &attrs, Shaping::Advanced, None);
         if let Some(run) = buffer.layout_runs().next() {
             let w = run.line_w / 10.0;
             if w > 0.0 {
@@ -2191,10 +2192,10 @@ impl App {
             // and during playback).
             let new_text = new_text.as_deref().unwrap_or("");
             let (range, inserted_len) = text_diff_edit(&old_text, new_text);
-            if let Some(session) = &mut self.snippet_session {
-                if !session.on_edit(range, inserted_len) {
-                    self.snippet_session = None;
-                }
+            if let Some(session) = &mut self.snippet_session
+                && !session.on_edit(range, inserted_len)
+            {
+                self.snippet_session = None;
             }
             if self.macro_recorder.is_recording() && !self.macro_playing && self.macro_suppress == 0
             {
@@ -2862,10 +2863,10 @@ impl App {
             return;
         }
         self.workspace_walked = true;
-        if self.index.is_none() {
-            if let Some(root) = self.workspace_root.clone() {
-                self.index = Some(IndexHandle::start(root));
-            }
+        if self.index.is_none()
+            && let Some(root) = self.workspace_root.clone()
+        {
+            self.index = Some(IndexHandle::start(root));
         }
     }
 
@@ -3291,14 +3292,15 @@ impl App {
                 | CommandAction::PlayMacro
                 | CommandAction::InsertSnippet
         );
-        if !macro_control && self.macro_recorder.is_recording() && !self.macro_playing {
-            if let Some(cmd) = crate::commands::COMMANDS
+        if !macro_control
+            && self.macro_recorder.is_recording()
+            && !self.macro_playing
+            && let Some(cmd) = crate::commands::COMMANDS
                 .iter()
                 .find(|c| c.action == action)
-            {
-                let id = cmd.id.to_string();
-                self.macro_recorder.record(MacroStep::Command { id });
-            }
+        {
+            let id = cmd.id.to_string();
+            self.macro_recorder.record(MacroStep::Command { id });
         }
         self.macro_suppress += 1;
         self.dispatch_command_inner(action);
@@ -3871,13 +3873,13 @@ impl App {
     /// a single word). `None` when the caret touches no word.
     fn word_at_active_caret(&self) -> Option<String> {
         let editor = &self.active_tab().editor;
-        if let Some(sel) = editor.primary_selection() {
-            if !sel.is_caret() {
-                let text = editor.buffer().slice(sel.range());
-                let trimmed = text.trim();
-                if !trimmed.is_empty() && trimmed.chars().all(editor_core::is_word_char) {
-                    return Some(trimmed.to_string());
-                }
+        if let Some(sel) = editor.primary_selection()
+            && !sel.is_caret()
+        {
+            let text = editor.buffer().slice(sel.range());
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && trimmed.chars().all(editor_core::is_word_char) {
+                return Some(trimmed.to_string());
             }
         }
         crate::index::word_at(
@@ -4148,39 +4150,38 @@ impl App {
             .get(cand_idx)
             .filter(|c| c.source == crate::completion::CompletionSource::Snippet)
             .map(|c| c.name.clone());
-        if let Some(trigger) = &snippet_trigger {
-            if let Some(snippet) =
+        if let Some(trigger) = &snippet_trigger
+            && let Some(snippet) =
                 crate::snippets::snippet_by_trigger(&self.snippets, trigger).cloned()
-            {
-                let Some((range, _, _)) = self.completion.accept_edit(cand_idx) else {
-                    return;
-                };
-                self.snippet_session = None;
-                let expansion = crate::snippets::expand_body(&snippet.body);
-                let base = range.start;
-                let body = expansion.text.clone();
-                let applied = self.edit_active(|e| e.apply_edits(vec![(range, body)], None));
-                self.completion.close();
-                if applied {
-                    self.completion_blocked_revision = Some(self.active_tab().editor.revision());
-                    match SnippetSession::new(&expansion, base) {
-                        Some(session) => {
-                            let selection = session.current_selection();
-                            self.snippet_session = Some(session);
-                            if let Some(selection) = selection {
-                                self.active_tab_mut().editor.set_selection(selection);
-                            }
-                        }
-                        None => {
-                            self.active_tab_mut()
-                                .editor
-                                .set_selection(Selection::caret(base + expansion.final_caret));
+        {
+            let Some((range, _, _)) = self.completion.accept_edit(cand_idx) else {
+                return;
+            };
+            self.snippet_session = None;
+            let expansion = crate::snippets::expand_body(&snippet.body);
+            let base = range.start;
+            let body = expansion.text.clone();
+            let applied = self.edit_active(|e| e.apply_edits(vec![(range, body)], None));
+            self.completion.close();
+            if applied {
+                self.completion_blocked_revision = Some(self.active_tab().editor.revision());
+                match SnippetSession::new(&expansion, base) {
+                    Some(session) => {
+                        let selection = session.current_selection();
+                        self.snippet_session = Some(session);
+                        if let Some(selection) = selection {
+                            self.active_tab_mut().editor.set_selection(selection);
                         }
                     }
+                    None => {
+                        self.active_tab_mut()
+                            .editor
+                            .set_selection(Selection::caret(base + expansion.final_caret));
+                    }
                 }
-                self.needs_redraw = true;
-                return;
             }
+            self.needs_redraw = true;
+            return;
         }
         let Some((range, text, caret_after)) = self.completion.accept_edit(cand_idx) else {
             return;
@@ -4341,12 +4342,11 @@ impl App {
         if let Some(st) = self.git_info.status_for(path) {
             return Some(st);
         }
-        if let (Some(root), Some(base)) = (&self.workspace_root, &self.git_info.root) {
-            if let Ok(rel) = path.strip_prefix(root) {
-                if let Some(st) = self.git_info.status_for(&base.join(rel)) {
-                    return Some(st);
-                }
-            }
+        if let (Some(root), Some(base)) = (&self.workspace_root, &self.git_info.root)
+            && let Ok(rel) = path.strip_prefix(root)
+            && let Some(st) = self.git_info.status_for(&base.join(rel))
+        {
+            return Some(st);
         }
         let canon = std::fs::canonicalize(path).ok()?;
         self.git_canonical.get(&canon).copied()
@@ -5060,10 +5060,10 @@ impl App {
             dialog = dialog.set_parent(window.as_ref());
         }
         if let Some(existing) = &tab.path {
-            if let Some(parent) = existing.parent() {
-                if !parent.as_os_str().is_empty() {
-                    dialog = dialog.set_directory(parent);
-                }
+            if let Some(parent) = existing.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                dialog = dialog.set_directory(parent);
             }
             if let Some(name) = existing.file_name() {
                 dialog = dialog.set_file_name(name.to_string_lossy().into_owned());
@@ -5818,13 +5818,12 @@ impl App {
         if self.font_families.is_none() {
             self.font_families = Some(scan_font_families());
         }
-        if let Some(families) = &mut self.font_families {
-            if !families
+        if let Some(families) = &mut self.font_families
+            && !families
                 .iter()
                 .any(|f| f.eq_ignore_ascii_case(&self.font_family))
-            {
-                families.insert(0, self.font_family.clone());
-            }
+        {
+            families.insert(0, self.font_family.clone());
         }
         let font_index = self
             .font_families
@@ -6031,10 +6030,9 @@ impl App {
         if let (Some(cmp), Some(path)) = (
             &self.compare,
             self.tabs.get(idx).and_then(|t| t.path.as_deref()),
-        ) {
-            if Self::paths_same_file(path, &cmp.left) || Self::paths_same_file(path, &cmp.right) {
-                self.compare = None;
-            }
+        ) && (Self::paths_same_file(path, &cmp.left) || Self::paths_same_file(path, &cmp.right))
+        {
+            self.compare = None;
         }
         self.snippet_session = None;
         if idx >= self.tabs.len() {
@@ -7655,10 +7653,13 @@ impl App {
                 folded_ranges,
             )
         };
-        if let Some((crev, ccols, cfv, cwrap, rows)) = &self.tabs[tab_idx].rows_cache {
-            if *crev == rev && *ccols == cols && *cfv == fold_version && *cwrap == self.word_wrap {
-                return rows.clone();
-            }
+        if let Some((crev, ccols, cfv, cwrap, rows)) = &self.tabs[tab_idx].rows_cache
+            && *crev == rev
+            && *ccols == cols
+            && *cfv == fold_version
+            && *cwrap == self.word_wrap
+        {
+            return rows.clone();
         }
         let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
         let rows = std::rc::Rc::new(display_rows(
@@ -7898,7 +7899,6 @@ impl App {
 
             let mut bounds: Vec<GlyphBound> = Vec::new();
             shape_segments(
-                &mut self.font_system,
                 line_buffer,
                 &segments,
                 &default_attrs,
@@ -8570,7 +8570,7 @@ impl App {
 
         let metrics = self.metrics();
         let mut line_buffer = Buffer::new_empty(metrics);
-        line_buffer.set_wrap(&mut self.font_system, Wrap::None);
+        line_buffer.set_wrap(Wrap::None);
         let default_attrs = self.default_attrs();
         let fg = Color::rgb(
             theme.foreground[0],
@@ -9134,10 +9134,12 @@ impl App {
                     .pane_rects
                     .iter()
                     .find(|(pid, _, _, _, _)| *pid == pane.id)
+                    && xf >= rx
+                    && xf < rx + rw
+                    && yf >= ry
+                    && yf < ry + rh
                 {
-                    if xf >= rx && xf < rx + rw && yf >= ry && yf < ry + rh {
-                        return pane.id;
-                    }
+                    return pane.id;
                 }
             }
         }
@@ -9218,15 +9220,15 @@ impl App {
         let rel = x - info.origin_x;
         let display_byte = byte_at_x(&info.glyphs, rel, info.display_text.len());
         let mut col = byte_to_char_in(&info.display_text, display_byte);
-        if let Some((pa, pb)) = info.preedit_range {
-            if display_byte > pa {
-                let pre_chars = byte_to_char_in(&info.display_text[..pb], pb)
-                    - byte_to_char_in(&info.display_text[..pa], pa);
-                let inside = display_byte.min(pb);
-                let inside_chars = byte_to_char_in(&info.display_text[..inside], inside)
-                    - byte_to_char_in(&info.display_text[..pa], pa);
-                col = col.saturating_sub(inside_chars.min(pre_chars));
-            }
+        if let Some((pa, pb)) = info.preedit_range
+            && display_byte > pa
+        {
+            let pre_chars = byte_to_char_in(&info.display_text[..pb], pb)
+                - byte_to_char_in(&info.display_text[..pa], pa);
+            let inside = display_byte.min(pb);
+            let inside_chars = byte_to_char_in(&info.display_text[..inside], inside)
+                - byte_to_char_in(&info.display_text[..pa], pa);
+            col = col.saturating_sub(inside_chars.min(pre_chars));
         }
         // `infos` come from the last drawn frame and can be
         // stale for a frame after a tab switch / layout change
@@ -9366,10 +9368,10 @@ impl App {
                 DisplayRow::Header { first_flat, .. } => first_flat,
                 DisplayRow::Match { flat } => flat,
             };
-            if self.find_files.select_flat(flat) {
-                if let Some(m) = self.find_files.results().flat_match(flat).cloned() {
-                    self.jump_to_file_match(&m);
-                }
+            if self.find_files.select_flat(flat)
+                && let Some(m) = self.find_files.results().flat_match(flat).cloned()
+            {
+                self.jump_to_file_match(&m);
             }
             return;
         }
@@ -9684,11 +9686,11 @@ impl App {
                 return;
             }
         }
-        if let Some(console_top) = self.python_console_top() {
-            if (y as f32) >= console_top {
-                self.on_py_console_mouse_down(x, y);
-                return;
-            }
+        if let Some(console_top) = self.python_console_top()
+            && (y as f32) >= console_top
+        {
+            self.on_py_console_mouse_down(x, y);
+            return;
         }
         if self.prefs_open {
             self.on_prefs_mouse_down(x, y);
@@ -9988,10 +9990,10 @@ impl App {
                     .unwrap_or(self.translate_tabs_to_spaces),
             );
         }
-        if self.detect_indentation {
-            if let Some(detected) = detect_indent(&tab.editor) {
-                return detected;
-            }
+        if self.detect_indentation
+            && let Some(detected) = detect_indent(&tab.editor)
+        {
+            return detected;
         }
         (self.tab_size, self.translate_tabs_to_spaces)
     }
@@ -10155,11 +10157,12 @@ impl App {
         // editor focus (no text overlay, no IME preedit) so the
         // find/picker fields keep their own keys, and the lookup
         // itself refuses plain typing chords.
-        if !self.overlay_open() && self.preedit.is_none() {
-            if let Some(action) = self.keybindings.lookup(&chord) {
-                self.dispatch_command(action);
-                return KeyOutcome::Handled;
-            }
+        if !self.overlay_open()
+            && self.preedit.is_none()
+            && let Some(action) = self.keybindings.lookup(&chord)
+        {
+            self.dispatch_command(action);
+            return KeyOutcome::Handled;
         }
         // Cmd+Shift+M toggles macro recording (start when idle,
         // stop + persist when recording; ignored during playback).
@@ -11693,18 +11696,17 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                         // Option+drag: live rectangular selection.
                         if let Some(hit) =
                             self.char_at_point_for_tab(drag_tab, position.x, position.y)
+                            && hit != anchor
                         {
-                            if hit != anchor {
-                                if let Some(tab) = self.tabs.get_mut(drag_tab) {
-                                    let set = crate::column::rect_selections(
-                                        tab.editor.buffer(),
-                                        anchor,
-                                        hit,
-                                    );
-                                    tab.editor.set_selections(set);
-                                }
-                                self.needs_redraw = true;
+                            if let Some(tab) = self.tabs.get_mut(drag_tab) {
+                                let set = crate::column::rect_selections(
+                                    tab.editor.buffer(),
+                                    anchor,
+                                    hit,
+                                );
+                                tab.editor.set_selections(set);
                             }
+                            self.needs_redraw = true;
                         }
                     } else {
                         let drag_tab = self.drag_tab.unwrap_or(self.active_idx());

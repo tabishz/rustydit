@@ -47,10 +47,10 @@ impl ChordGuard {
     /// A physical key was released; clears the guard when it was
     /// the opening key.
     pub fn on_release(&mut self, physical: &PhysicalKey) {
-        if let PhysicalKey::Code(code) = physical {
-            if self.armed == Some(*code) {
-                self.armed = None;
-            }
+        if let PhysicalKey::Code(code) = physical
+            && self.armed == Some(*code)
+        {
+            self.armed = None;
         }
     }
 

@@ -107,7 +107,7 @@ What's in the UI today:
 ## Prerequisites
 
 - macOS on Apple Silicon (minimum macOS 14), `aarch64-apple-darwin`
-- Rust 1.99.1 (workspace MSRV 1.85) with the usual components
+- Rust 1.101.0 (workspace MSRV 1.101) with the usual components
   (`cargo`, `rustfmt`, `clippy`)
 - `codesign` (ships with Xcode command-line tools) — only for bundling
 

@@ -5,45 +5,40 @@ edition.workspace = true
 rust-version.workspace = true
 
 # Grammar selection (verified against crates.io metadata + parser.c ABIs).
-# The one runtime actually used is tree-sitter 0.25 (C ABI 13..=15), which
-# accepts both ABI-14 grammars (json) and ABI-15 grammars (rust/md):
-#   tree-sitter-rust 0.24.2          -> tree-sitter ^0.25, ABI 15
-#   tree-sitter-python 0.25.0        -> tree-sitter ^0.25, ABI 15
-#   tree-sitter-typescript-next 0.25.5 -> tree-sitter ^0.25 (maintained fork;
-#                                      official tree-sitter-typescript has no
-#                                      0.25-runtime release, latest is 0.23.2)
-#   tree-sitter-json 0.24.8          -> ABI 14; no 0.25 release exists. Its
-#                                      crate needs only tree_sitter_language
-#                                      at build time (its tree-sitter ^0.24
-#                                      requirement is dev-only), and the 0.25
-#                                      runtime accepts ABI 14 grammars.
-#   tree-sitter-md 0.5.1             -> ABI 15; same situation (next md
-#                                      releases jump straight to ^0.26).
-# `cargo tree -p editor-syntax --duplicates` prints nothing: 0.25.10 is the
+# The one runtime actually used is tree-sitter 0.27.3 (C ABI 13..=15), which
+# accepts both ABI-14 grammars (json) and ABI-15 grammars (rust/md). Every
+# grammar below is the latest crates.io release of its crate at audit time;
+# most still target older tree-sitter lines in their own metadata because
+# they depend only on tree_sitter_language at runtime (their tree-sitter
+# requirement is dev-only), and the 0.27 runtime accepts ABI 13..=15:
+#   tree-sitter-rust 0.24.2 (ABI 15), tree-sitter-python 0.25.0 (ABI 15),
+#   tree-sitter-typescript-next 0.25.5 (maintained fork; official
+#   tree-sitter-typescript has no newer release, latest is 0.23.2),
+#   tree-sitter-json 0.24.8 (ABI 14), tree-sitter-md 0.5.4 (ABI 15).
+# `cargo tree -p editor-syntax --duplicates` prints nothing: 0.27.3 is the
 # only tree-sitter runtime in the graph.
-# tree-sitter 0.24 (promising on Cargo reqs alone) cannot load the ABI-15
-# rust/md grammars ("Incompatible language version 15. Expected maximum 14").
+# tree-sitter 0.24 cannot load the ABI-15 rust/md grammars ("Incompatible
+# language version 15. Expected maximum 14"), so stay >= 0.25.
 [dependencies]
-tree-sitter = "=0.25.10"
+tree-sitter = "=0.27.3"
 tree-sitter-rust = "=0.24.2"
 tree-sitter-typescript-next = "=0.25.5"
 tree-sitter-python = "=0.25.0"
 tree-sitter-json = "=0.24.8"
-tree-sitter-md = "=0.5.1"
+tree-sitter-md = "=0.5.4"
 # Phase 4 onboarding round 2 (all verified: parser.c ABI 13..=15, and every
 # crate below depends only on tree-sitter-language at runtime -- its
 # tree-sitter requirement is dev-only, like tree-sitter-json/tree-sitter-md
-# above -- so 0.25.10 stays the single runtime):
-#   tree-sitter-c 0.24.2 (ABI 15), tree-sitter-cpp 0.23.4 (ABI 14; no
-#   0.25-runtime release exists), tree-sitter-go 0.25.0 (ABI 15),
-#   tree-sitter-html 0.23.2 (ABI 14; no 0.25 release),
+# above -- so 0.27.3 stays the single runtime):
+#   tree-sitter-c 0.24.2 (ABI 15), tree-sitter-cpp 0.23.4 (ABI 14),
+#   tree-sitter-go 0.25.0 (ABI 15), tree-sitter-html 0.23.2 (ABI 14),
 #   tree-sitter-css 0.25.0 (ABI 15), tree-sitter-yaml 0.7.2 (ABI 14),
 #   tree-sitter-toml-ng 0.7.0 (ABI 14; maintained successor of the stale
 #   tree-sitter-toml 0.20.0, which depends on tree-sitter directly),
 #   tree-sitter-bash 0.25.1 (ABI 15; also serves Zsh), tree-sitter-php
-#   0.25.3 (ABI 15), tree-sitter-java 0.23.5 (ABI 14; no 0.25 release),
-#   tree-sitter-c-sharp 0.25.0 (ABI 15), tree-sitter-lua 0.5.0 (ABI 15),
-#   tree-sitter-groovy 0.1.2 (ABI 14), tree-sitter-powershell 0.25.10
+#   0.26.0 (ABI 15), tree-sitter-java 0.23.5 (ABI 14),
+#   tree-sitter-c-sharp 0.25.1 (ABI 15), tree-sitter-lua 0.5.0 (ABI 15),
+#   tree-sitter-groovy 0.1.2 (ABI 14), tree-sitter-powershell 0.26.6
 #   (ABI 15), tree-sitter-ini 1.4.0 (ABI 15).
 tree-sitter-c = "=0.24.2"
 tree-sitter-cpp = "=0.23.4"
@@ -53,15 +48,15 @@ tree-sitter-css = "=0.25.0"
 tree-sitter-yaml = "=0.7.2"
 tree-sitter-toml-ng = "=0.7.0"
 tree-sitter-bash = "=0.25.1"
-tree-sitter-php = "=0.25.3"
+tree-sitter-php = "=0.26.0"
 tree-sitter-java = "=0.23.5"
-tree-sitter-c-sharp = "=0.25.0"
+tree-sitter-c-sharp = "=0.25.1"
 tree-sitter-lua = "=0.5.0"
 tree-sitter-groovy = "=0.1.2"
-tree-sitter-powershell = "=0.25.10"
+tree-sitter-powershell = "=0.26.6"
 tree-sitter-ini = "=1.4.0"
 # SQL: tree-sitter-sql 0.0.2 is unusable here (it depends on tree-sitter
 # 0.19.3 directly, a second runtime); tree-sitter-sequel 0.3.13 (ABI 15,
-# tree-sitter-language only at runtime, dev tree-sitter ~0.25.0) is the
+# tree-sitter-language only at runtime, dev tree-sitter only) is the
 # general SQL grammar that fits the one-runtime rule.
 tree-sitter-sequel = "=0.3.13"
