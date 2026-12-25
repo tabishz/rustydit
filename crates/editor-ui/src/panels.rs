@@ -232,6 +232,18 @@ pub fn line_char_lens(buffer: &editor_core::Buffer) -> Vec<usize> {
 
 /// Sidebar width in logical points.
 pub const SIDEBAR_W_LOGICAL: f32 = 240.0;
+/// Narrowest the sidebar can be dragged to (logical px).
+pub const MIN_SIDEBAR_W_LOGICAL: f32 = 120.0;
+/// Widest the sidebar can be dragged to (logical px).
+pub const MAX_SIDEBAR_W_LOGICAL: f32 = 900.0;
+
+/// Clamps a sidebar width (logical px) for a window of
+/// `window_logical` logical px: at least the minimum, at most
+/// 70% of the window and never above the absolute max.
+pub fn clamp_sidebar_width(logical: f32, window_logical: f32) -> f32 {
+    let max = (window_logical * 0.7).clamp(MIN_SIDEBAR_W_LOGICAL, MAX_SIDEBAR_W_LOGICAL);
+    logical.clamp(MIN_SIDEBAR_W_LOGICAL, max)
+}
 /// Cap on sidebar rows built from one walk (the tree stays
 /// responsive on huge repos; the status is honest, not truncated
 /// silently — see `app.rs` notes).
@@ -740,6 +752,18 @@ mod tests {
         // An open 240pt sidebar counts against the width.
         assert!(minimap_visible(800.0, SIDEBAR_W_LOGICAL));
         assert!(!minimap_visible(700.0, SIDEBAR_W_LOGICAL));
+    }
+
+    #[test]
+    fn clamp_sidebar_width_bounds() {
+        assert_eq!(clamp_sidebar_width(240.0, 1400.0), 240.0);
+        assert_eq!(clamp_sidebar_width(50.0, 1400.0), MIN_SIDEBAR_W_LOGICAL);
+        assert_eq!(clamp_sidebar_width(5000.0, 1400.0), MAX_SIDEBAR_W_LOGICAL);
+        // 70% of the window caps below the absolute max.
+        let capped = clamp_sidebar_width(5000.0, 1000.0);
+        assert!((capped - 700.0).abs() < 0.01, "{capped}");
+        // Tiny window: the minimum wins over the 70% cap.
+        assert_eq!(clamp_sidebar_width(240.0, 100.0), MIN_SIDEBAR_W_LOGICAL);
     }
 
     #[test]

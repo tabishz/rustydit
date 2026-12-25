@@ -1035,6 +1035,12 @@ struct App {
     picker: PickerState,
     /// Workspace root derived from the launch paths, if any.
     workspace_root: Option<PathBuf>,
+    /// Whether `workspace_root` was explicitly chosen (folder
+    /// opened or passed on the command line / restored from
+    /// session) vs derived from tab paths at startup. Only
+    /// explicit roots are persisted back into the session, so
+    /// a derived guess never locks itself in.
+    root_explicit: bool,
     /// Workspace file snapshot published by the background index
     /// worker (empty until the first snapshot lands).
     workspace_files: Vec<PathBuf>,
@@ -1102,6 +1108,13 @@ struct App {
     replace_window_start: usize,
     /// Sidebar state (open flag + scroll) and its walked tree.
     sidebar: SidebarState,
+    /// Sidebar width in logical px (divider-drag resizable,
+    /// persisted in the live session).
+    sidebar_width: f32,
+    /// True while the sidebar divider is being dragged.
+    sidebar_drag: bool,
+    /// Last cursor icon set on the window (change-only updates).
+    cursor_icon: winit::window::CursorIcon,
     sidebar_entries: Vec<SidebarEntry>,
     sidebar_built: bool,
     /// Hitboxes of visible sidebar rows: (entry idx, x, y, w, h).
@@ -1390,10 +1403,26 @@ impl App {
             }
         }
         recent_files.truncate(crate::session::MAX_RECENT_FILES);
-        let root = workspace_root_for_paths(&paths).or_else(|| {
-            let restored_paths: Vec<PathBuf> =
-                restore_tabs.iter().filter_map(|t| t.path.clone()).collect();
-            workspace_root_for_paths(&restored_paths)
+        let (root, root_explicit) = match workspace_root_for_paths(&paths) {
+            Some(r) => (Some(r), true),
+            None => match live_session.workspace_root.clone().filter(|p| p.is_dir()) {
+                Some(r) => (Some(r), true),
+                None => {
+                    let restored_paths: Vec<PathBuf> =
+                        restore_tabs.iter().filter_map(|t| t.path.clone()).collect();
+                    (workspace_root_for_paths(&restored_paths), false)
+                }
+            },
+        };
+        // Sidebar defaults open when a workspace folder is
+        // present (an explicit session choice wins), at the
+        // persisted width when there is one.
+        let sidebar_open_initial = live_session.sidebar_open.unwrap_or_else(|| root.is_some());
+        let sidebar_width_initial = live_session.sidebar_width.map_or(SIDEBAR_W_LOGICAL, |w| {
+            w.clamp(
+                crate::panels::MIN_SIDEBAR_W_LOGICAL,
+                crate::panels::MAX_SIDEBAR_W_LOGICAL,
+            )
         });
         // Theme: "auto" resolves against the live window theme in
         // resumed(); everything else resolves now (custom JSON
@@ -1495,6 +1524,7 @@ impl App {
             ff_exclude_window_start: 0,
             picker: PickerState::new(),
             workspace_root: root,
+            root_explicit,
             workspace_files: Vec::new(),
             workspace_walked: false,
             index,
@@ -1521,7 +1551,14 @@ impl App {
             find_field_focused: false,
             find_drag_anchor: None,
             replace_window_start: 0,
-            sidebar: SidebarState::new(),
+            sidebar: {
+                let mut s = SidebarState::new();
+                s.set_open(sidebar_open_initial);
+                s
+            },
+            sidebar_width: sidebar_width_initial,
+            sidebar_drag: false,
+            cursor_icon: winit::window::CursorIcon::Default,
             sidebar_entries: Vec::new(),
             sidebar_built: false,
             sidebar_rects: Vec::new(),
@@ -2016,6 +2053,12 @@ impl App {
                 .join("/"),
         );
         sig.push_str(&format!("{:?}", self.pane_focus));
+        sig.push_str(&format!(
+            "|{}|{}|{:?}",
+            self.sidebar.is_open(),
+            self.sidebar_width as i32,
+            self.workspace_root
+        ));
         sig
     }
 
@@ -2044,6 +2087,13 @@ impl App {
                     right: self.panes[0][1].tab,
                     focus_right: self.pane_focus == (0, 1),
                 })
+            } else {
+                None
+            },
+            sidebar_open: Some(self.sidebar.is_open()),
+            sidebar_width: Some(self.sidebar_width),
+            workspace_root: if self.root_explicit {
+                self.workspace_root.clone()
             } else {
                 None
             },
@@ -4576,7 +4626,7 @@ impl App {
         let logical = if window_logical < MIN_WINDOW_LOGICAL_FOR_SIDEBAR {
             (window_logical * 0.5).max(0.0)
         } else {
-            SIDEBAR_W_LOGICAL.min(window_logical)
+            self.sidebar_width.min(window_logical)
         };
         logical * scale
     }
@@ -5077,6 +5127,7 @@ impl App {
     /// [`Self::open_folder_dialog`]) and shows the sidebar tree.
     fn open_workspace_folder(&mut self, root: PathBuf) {
         self.workspace_root = Some(root.clone());
+        self.root_explicit = true;
         self.find_files.set_folder(None);
         self.sidebar_built = false;
         self.sidebar_entries.clear();
@@ -8301,6 +8352,11 @@ impl App {
         let pad = self.padding();
         let cw = self.char_width.max(1.0);
         quads.rect(sx, sy, sw, sh, theme.rgba(theme.sidebar_background));
+        // Divider line on the right edge (the drag target).
+        let mut sep = theme.rgba(theme.foreground);
+        sep[3] = 0.25;
+        let bw = (1.0 * self.scale as f32).max(1.0);
+        quads.rect(sx + sw - bw, sy, bw, sh, sep);
         let default_attrs = self.default_attrs();
         let fg = Color::rgb(
             theme.foreground[0],
@@ -9543,6 +9599,33 @@ impl App {
             let (xf, yf) = (x as f32, y as f32);
             if xf >= lx && xf < lx + lw && yf >= ly && yf < ly + lh {
                 self.open_line_ending_picker();
+                return;
+            }
+        }
+        // Sidebar divider: press starts a width drag (the
+        // cursor turns into a column-resize grip here);
+        // double-click resets to the default width.
+        if self.sidebar.is_open() && !self.zen && self.sidebar_rect.is_some() {
+            let sw = self.sidebar_width_phys();
+            let (xf, yf) = (x as f32, y as f32);
+            let hit = sw > 0.0
+                && (xf - sw).abs() <= (5.0 * self.scale as f32).max(4.0)
+                && yf >= self.text_top
+                && yf < self.text_top + self.text_height;
+            if hit {
+                let now = Instant::now();
+                let dbl = self.last_click.is_some_and(|(t, lx, ly)| {
+                    now.duration_since(t).as_millis() < 500
+                        && (lx - x).abs() < 6.0
+                        && (ly - y).abs() < 6.0
+                });
+                self.last_click = Some((now, x, y));
+                if dbl {
+                    self.sidebar_width = SIDEBAR_W_LOGICAL;
+                } else {
+                    self.sidebar_drag = true;
+                }
+                self.needs_redraw = true;
                 return;
             }
         }
@@ -11334,6 +11417,12 @@ impl ApplicationHandler<muda::MenuEvent> for App {
         for tab in &mut self.tabs {
             tab.sync_syntax(&mut self.syntax, "");
         }
+        // The sidebar may start open (folder present): build
+        // its tree now (toggle/open-folder do the same on theirs).
+        if self.sidebar.is_open() {
+            self.ensure_sidebar_entries();
+            self.refresh_git();
+        }
         // Latch the startup snapshot so the debounce does not
         // rewrite an identical session file just for launching;
         // quit still writes, and any later change re-arms it.
@@ -11509,6 +11598,30 @@ impl ApplicationHandler<muda::MenuEvent> for App {
             },
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse_pos = (position.x, position.y);
+                // Column-resize cursor over the sidebar divider.
+                {
+                    let want = if self.sidebar_drag {
+                        winit::window::CursorIcon::ColResize
+                    } else if self.sidebar.is_open() && !self.zen {
+                        let sw = self.sidebar_width_phys();
+                        let near = sw > 0.0
+                            && ((position.x as f32) - sw).abs()
+                                <= (5.0 * self.scale as f32).max(4.0)
+                            && (position.y as f32) >= self.text_top
+                            && (position.y as f32) < self.text_top + self.text_height;
+                        if near {
+                            winit::window::CursorIcon::ColResize
+                        } else {
+                            winit::window::CursorIcon::Default
+                        }
+                    } else {
+                        winit::window::CursorIcon::Default
+                    };
+                    if want != self.cursor_icon {
+                        self.cursor_icon = want;
+                        window.set_cursor(want);
+                    }
+                }
                 // Hover dwell tracking (no drag, no picker/bar):
                 // record the word under the pointer; the popup
                 // itself is built in about_to_wait after ~600ms.
@@ -11554,7 +11667,15 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                     && self.drag_start.is_some_and(|(sx, sy)| {
                         (position.x - sx).abs() < 4.0 && (position.y - sy).abs() < 4.0
                     });
-                if self.minimap_drag {
+                if self.sidebar_drag {
+                    let scale = self.scale as f32;
+                    let window_logical = (self.size_phys.0 as f32 / scale.max(0.01)).max(0.0);
+                    self.sidebar_width = crate::panels::clamp_sidebar_width(
+                        position.x as f32 / scale.max(0.01),
+                        window_logical,
+                    );
+                    self.needs_redraw = true;
+                } else if self.minimap_drag {
                     self.apply_minimap_point(position.y as f32);
                 } else if drag_settled {
                     // Still settling: keep the click selection.
@@ -11620,6 +11741,7 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                             self.mouse_down = false;
                             self.drag_start = None;
                             self.find_drag_anchor = None;
+                            self.sidebar_drag = false;
                             self.drag_anchor = None;
                             self.drag_tab = None;
                             self.drag_pane = None;
@@ -11868,6 +11990,107 @@ mod tests {
         app.dispatch_menu_event("menu.paste");
         assert_eq!(app.active_tab().editor.text(), format!("buffer{expected}"));
         assert_eq!(app.find_bar.find_input().text(), "");
+    }
+
+    #[test]
+    fn sidebar_defaults_open_with_folder_and_restores_session_state() {
+        let base =
+            std::env::temp_dir().join(format!("rustydit-sidebar-test-{}", std::process::id()));
+        let root = base.join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        // Folder present, no session: sidebar open at default width.
+        {
+            let app = App::new(vec![root.clone()], crate::UiOptions::default());
+            assert!(app.sidebar.is_open());
+            assert_eq!(app.sidebar_width, SIDEBAR_W_LOGICAL);
+        }
+        // No folder: sidebar closed.
+        {
+            let app = App::new(vec![], crate::UiOptions::default());
+            assert!(!app.sidebar.is_open());
+        }
+        // Explicit session state wins over the folder default.
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let mut session = crate::session::LiveSession {
+            sidebar_open: Some(false),
+            sidebar_width: Some(333.0),
+            ..Default::default()
+        };
+        session.save(&data).unwrap();
+        let options = crate::UiOptions {
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        };
+        {
+            let app = App::new(vec![root.clone()], options);
+            assert!(!app.sidebar.is_open());
+            assert_eq!(app.sidebar_width, 333.0);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn workspace_root_restored_from_session_not_tab_parent() {
+        // Regression: the root was re-derived from the first
+        // restored tab's parent, so after relaunch the tree
+        // showed only that subfolder (e.g. src/) instead of
+        // the opened project folder.
+        let base = std::env::temp_dir().join(format!("rustydit-root-test-{}", std::process::id()));
+        let root = base.join("proj");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("file.rs"), "fn main() {}\n").unwrap();
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let session = crate::session::LiveSession {
+            workspace_root: Some(root.clone()),
+            tabs: vec![crate::session::LiveTab {
+                path: Some(src.join("file.rs")),
+                name: "file.rs".to_string(),
+                contents: None,
+                caret: 0,
+            }],
+            ..Default::default()
+        };
+        let mut session = session;
+        session.save(&data).unwrap();
+        let options = crate::UiOptions {
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        };
+        {
+            let app = App::new(vec![], options);
+            assert_eq!(app.workspace_root.as_deref(), Some(root.as_path()));
+            assert_eq!(
+                app.live_session().workspace_root.as_deref(),
+                Some(root.as_path())
+            );
+        }
+        // A tab-derived root is used this session but never
+        // persisted (it must not lock itself in as the root).
+        let data2 = base.join("data2");
+        std::fs::create_dir_all(&data2).unwrap();
+        let mut session2 = crate::session::LiveSession {
+            tabs: vec![crate::session::LiveTab {
+                path: Some(src.join("file.rs")),
+                name: "file.rs".to_string(),
+                contents: None,
+                caret: 0,
+            }],
+            ..Default::default()
+        };
+        session2.save(&data2).unwrap();
+        let options2 = crate::UiOptions {
+            data_dir: Some(data2),
+            ..Default::default()
+        };
+        {
+            let app = App::new(vec![], options2);
+            assert_eq!(app.workspace_root.as_deref(), Some(src.as_path()));
+            assert_eq!(app.live_session().workspace_root, None);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

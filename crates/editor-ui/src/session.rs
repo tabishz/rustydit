@@ -64,7 +64,7 @@ pub struct LiveSplit {
 }
 
 /// The persisted live session.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LiveSession {
     /// Recently opened files, most recent first.
@@ -75,6 +75,19 @@ pub struct LiveSession {
     pub active_tab: usize,
     /// Split pair, when a split is open.
     pub split: Option<LiveSplit>,
+    /// Sidebar tree visibility; `None` = automatic (open when
+    /// a workspace folder is present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_open: Option<bool>,
+    /// Sidebar width in logical px; `None` = default width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<f32>,
+    /// Workspace folder root (the folder whose tree the
+    /// sidebar shows); `None` when no folder was opened.
+    /// Persisted so a relaunch rebuilds the tree from the
+    /// same root instead of re-deriving it from tab parents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<PathBuf>,
     /// Unix timestamp (seconds) of the last save; 0 = never saved.
     pub saved_at_unix: u64,
     /// Legacy (pre-Phase-4 shell) buffers; read-only compatibility,
@@ -224,6 +237,7 @@ mod tests {
     fn roundtrip_through_disk_preserves_tabs_split_and_recents() {
         let dir = temp_dir("roundtrip");
         let mut session = LiveSession {
+            workspace_root: Some(PathBuf::from("/tmp/proj")),
             recent_files: vec![PathBuf::from("/tmp/a.rs"), PathBuf::from("/tmp/b.rs")],
             tabs: vec![
                 LiveTab {
@@ -254,6 +268,7 @@ mod tests {
         assert_eq!(loaded.active_tab, 1);
         assert_eq!(loaded.split, session.split);
         assert_eq!(loaded.recent_files, session.recent_files);
+        assert_eq!(loaded.workspace_root, session.workspace_root);
         assert!(loaded.saved_at_unix > 0);
         assert_eq!(loaded.valid_split(), session.split);
         let _ = std::fs::remove_dir_all(&dir);
