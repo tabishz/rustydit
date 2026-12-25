@@ -1090,6 +1090,14 @@ struct App {
     bar_rects: Vec<(BarClickTarget, f32, f32, f32, f32)>,
     /// Char index where the find field's visible window starts.
     find_window_start: usize,
+    /// Whether the find-bar field currently owns the keyboard.
+    /// The bar can stay visible with focus back in the editor
+    /// (after clicking into the text); typing/clipboard then
+    /// act on the buffer, not the field.
+    find_field_focused: bool,
+    /// Anchor char of an in-progress mouse drag inside the
+    /// focused find-bar field, if any.
+    find_drag_anchor: Option<usize>,
     /// Char index where the replace field's visible window starts.
     replace_window_start: usize,
     /// Sidebar state (open flag + scroll) and its walked tree.
@@ -1510,6 +1518,8 @@ impl App {
             chord_tracker: ChordTracker::new(),
             bar_rects: Vec::new(),
             find_window_start: 0,
+            find_field_focused: false,
+            find_drag_anchor: None,
             replace_window_start: 0,
             sidebar: SidebarState::new(),
             sidebar_entries: Vec::new(),
@@ -1833,14 +1843,130 @@ impl App {
     /// Dispatches one native-menu activation by its stable id.
     /// Returns `true` when the app should quit (the Quit item
     /// flushes the live session first, here).
+    /// Menu Paste: routes to the focused overlay field when
+    /// one owns the keyboard. macOS menu accelerators bypass
+    /// winit entirely, so the overlay-aware winit clipboard
+    /// paths never see Cmd+V while an overlay is open — without
+    /// this routing the paste lands in the buffer behind the
+    /// find bar. The preferences panel owns the keyboard too
+    /// and simply swallows the action.
+    fn menu_paste(&mut self) {
+        if self.prefs_open {
+            return;
+        }
+        if self.picker.is_open() {
+            let text = self.clipboard_text();
+            if self.picker.insert_text(&text) {
+                self.refresh_picker();
+            }
+        } else if self.find_bar.is_open() && self.find_field_focused {
+            let text = self.clipboard_text();
+            if self.find_bar.insert_focused_text(&text) {
+                self.refresh_find_matches();
+            }
+        } else if self.find_files.is_open() {
+            let text = self.clipboard_text();
+            if self.find_files.insert_focused_text(&text)
+                && self.find_files.focus() != FindFilesFocus::Replace
+            {
+                self.refresh_find_files_search();
+            }
+        } else if self.python_console_open() {
+            #[cfg(feature = "python")]
+            {
+                let text = self.clipboard_text();
+                self.py_console.input_mut().insert_str(&text);
+            }
+        } else {
+            self.paste();
+        }
+    }
+
+    /// Menu Copy: see [`Self::menu_paste`] for why the routing
+    /// exists (focused overlay field wins over the buffer).
+    fn menu_copy(&mut self) {
+        if self.prefs_open {
+            return;
+        }
+        if self.picker.is_open() {
+            let text = selected_text_of(self.picker.input());
+            if !text.is_empty() {
+                self.set_clipboard_text(text);
+            }
+        } else if self.find_bar.is_open() && self.find_field_focused {
+            let text = selected_text_of(self.find_bar.focused_input());
+            if !text.is_empty() {
+                self.set_clipboard_text(text);
+            }
+        } else if self.find_files.is_open() {
+            let text = selected_text_of(self.find_files.focused_input());
+            if !text.is_empty() {
+                self.set_clipboard_text(text);
+            }
+        } else if self.python_console_open() {
+            #[cfg(feature = "python")]
+            {
+                let text = selected_text_of(self.py_console.input());
+                if !text.is_empty() {
+                    self.set_clipboard_text(text);
+                }
+            }
+        } else {
+            self.copy_selection();
+        }
+    }
+
+    /// Menu Cut: see [`Self::menu_paste`].
+    fn menu_cut(&mut self) {
+        if self.prefs_open {
+            return;
+        }
+        if self.picker.is_open() {
+            let text = selected_text_of(self.picker.input());
+            if !text.is_empty() {
+                self.set_clipboard_text(text);
+            }
+            if self.picker.insert_text("") {
+                self.refresh_picker();
+            }
+        } else if self.find_bar.is_open() && self.find_field_focused {
+            let text = selected_text_of(self.find_bar.focused_input());
+            if !text.is_empty() {
+                self.set_clipboard_text(text);
+            }
+            if self.find_bar.insert_focused_text("") {
+                self.refresh_find_matches();
+            }
+        } else if self.find_files.is_open() {
+            let text = selected_text_of(self.find_files.focused_input());
+            if !text.is_empty() {
+                self.set_clipboard_text(text);
+            }
+            if self.find_files.insert_focused_text("")
+                && self.find_files.focus() != FindFilesFocus::Replace
+            {
+                self.refresh_find_files_search();
+            }
+        } else if self.python_console_open() {
+            #[cfg(feature = "python")]
+            {
+                let text = selected_text_of(self.py_console.input());
+                if !text.is_empty() {
+                    self.set_clipboard_text(text);
+                }
+                self.py_console.input_mut().insert_str("");
+            }
+        } else {
+            self.copy_selection();
+            self.edit_active(|e| e.delete_selection());
+        }
+    }
+
     fn dispatch_menu_event(&mut self, id: &str) -> bool {
         match id {
-            "menu.cut" => {
-                self.copy_selection();
-                self.edit_active(|e| e.delete_selection());
-            }
-            "menu.copy" => self.copy_selection(),
-            "menu.paste" => self.paste(),
+            "menu.cut" => self.menu_cut(),
+            "menu.copy" => self.menu_copy(),
+            "menu.paste" => self.menu_paste(),
             "menu.quit" => {
                 if self.confirm_quit() {
                     self.write_session();
@@ -2167,6 +2293,7 @@ impl App {
 
     /// Opens the find bar (`Cmd+F` / `Cmd+Alt+F` from the editor).
     fn open_find_bar(&mut self, replace: bool) {
+        self.find_field_focused = true;
         self.snippet_session = None;
         self.preedit = None;
         self.picker.close();
@@ -2177,9 +2304,31 @@ impl App {
             self.find_bar.toggle_replace();
         } else {
             self.find_bar.open_find();
+            // Seed from a single-line editor selection
+            // (Sublime behaviour); multiline/caret selections
+            // keep the previous find text.
+            if let Some(seed) = self.find_seed_from_selection() {
+                self.find_bar.set_find_text(&seed);
+            }
         }
         self.refresh_find_matches();
         self.needs_redraw = true;
+    }
+
+    /// Cmd+F seed: the active selection's text when it is a
+    /// single non-empty line, else None.
+    fn find_seed_from_selection(&self) -> Option<String> {
+        let editor = &self.active_tab().editor;
+        let sel = editor.primary_selection()?;
+        if sel.is_caret() {
+            return None;
+        }
+        let text = editor.buffer().slice(sel.range());
+        if text.is_empty() || text.contains('\n') || text.contains('\r') {
+            None
+        } else {
+            Some(text)
+        }
     }
 
     // -----------------------------------------------------------------
@@ -9045,9 +9194,37 @@ impl App {
     /// Clicks in the find-bar rows: toggles and buttons act at once,
     /// field clicks focus the field and place its caret by x. The
     /// click is always consumed (the editor never sees it).
+    /// Char index in the focused find-bar field for a physical
+    /// x (mirrors the click caret math in on_bar_mouse_down).
+    fn find_field_char_at(&self, x: f64) -> Option<usize> {
+        let target = match self.find_bar.focus() {
+            FindFocus::Find => BarClickTarget::FindField,
+            FindFocus::Replace => BarClickTarget::ReplaceField,
+        };
+        let rect_x = self
+            .bar_rects
+            .iter()
+            .find(|(t, ..)| *t == target)
+            .map(|(_, rx, _, _, _)| *rx)?;
+        let window_start = match self.find_bar.focus() {
+            FindFocus::Find => self.find_window_start,
+            FindFocus::Replace => self.replace_window_start,
+        };
+        let text_x = rect_x + self.padding() * 0.4;
+        let offset = ((x as f32 - text_x) / self.char_width.max(1.0)).round();
+        let caret = if offset <= 0.0 {
+            window_start
+        } else {
+            window_start + offset as usize
+        };
+        let len = self.find_bar.focused_input().text().chars().count();
+        Some(caret.min(len))
+    }
+
     fn on_bar_mouse_down(&mut self, x: f64, y: f64) {
         self.preedit = None;
         self.drag_anchor = None;
+        self.find_field_focused = true;
         let (xf, yf) = (x as f32, y as f32);
         let hit = self
             .bar_rects
@@ -9075,7 +9252,9 @@ impl App {
                 window_start + offset as usize
             };
             let len = self.find_bar.focused_input().text().chars().count();
-            self.find_bar.set_focused_caret(caret.min(len));
+            let caret = caret.min(len);
+            self.find_bar.set_focused_caret(caret);
+            self.find_drag_anchor = Some(caret);
         }
         self.execute_bar_action(action);
     }
@@ -9315,6 +9494,7 @@ impl App {
         self.minimap_drag = false;
         let tab_h = TAB_BAR_H * self.scale as f32;
         if !self.zen && (y as f32) < tab_h {
+            self.find_field_focused = false;
             let cmd_click = self.modifiers.super_key();
             for i in 0..self.tab_rects.len() {
                 let (tx, tw) = self.tab_rects[i];
@@ -9381,6 +9561,7 @@ impl App {
                     })
                     .map(|(idx, _, _, _, _)| *idx);
                 if let Some(idx) = hit {
+                    self.find_field_focused = false;
                     let entry = self.sidebar_entries.get(idx).cloned();
                     if let Some(entry) = entry {
                         let now = Instant::now();
@@ -9466,6 +9647,9 @@ impl App {
         if self.focused_pane_id() != hit_pane {
             self.focus_pane_id(hit_pane);
         }
+        // Clicking into the text returns keyboard focus to the
+        // editor (the find bar may stay visible, unfocused).
+        self.find_field_focused = false;
         // Cmd+click (or Ctrl+click) a word in the editor area =
         // Goto Definition (tab-bar Cmd+click keeps Phase 2 meaning).
         if self.modifiers.super_key() || self.modifiers.control_key() {
@@ -9615,6 +9799,18 @@ fn context_rows(has_selection: bool, has_clipboard: bool) -> Vec<ContextRow> {
     ]
 }
 
+/// The selected slice of a line input (clipboard copy source
+/// for overlay fields).
+fn selected_text_of(input: &crate::overlay::LineInput) -> String {
+    let sel = input.selection_range();
+    input
+        .text()
+        .chars()
+        .skip(sel.start)
+        .take(sel.len())
+        .collect()
+}
+
 /// Open context menu: anchor point (physical px, clamped at
 /// draw time) plus its rows.
 struct ContextMenu {
@@ -9660,6 +9856,14 @@ impl App {
             return;
         }
         let text = parts.join("\n");
+        self.internal_clipboard = text.clone();
+        if let Some(clipboard) = &mut self.clipboard {
+            let _ = clipboard.set_text(text);
+        }
+    }
+
+    /// Sets both clipboards (system + internal fallback).
+    fn set_clipboard_text(&mut self, text: String) {
         self.internal_clipboard = text.clone();
         if let Some(clipboard) = &mut self.clipboard {
             let _ = clipboard.set_text(text);
@@ -10096,6 +10300,20 @@ impl App {
         {
             return KeyOutcome::Handled;
         }
+        // With keyboard focus back in the editor (find bar
+        // still visible), Esc closes the bar instead of
+        // clearing the editor selection.
+        if self.find_bar.is_open()
+            && !self.find_field_focused
+            && !chord.cmd
+            && !chord.alt
+            && !chord.ctrl
+            && chord.key == KeyKind::Escape
+        {
+            self.find_bar.close();
+            self.needs_redraw = true;
+            return KeyOutcome::Handled;
+        }
         // The preferences panel owns the keyboard while open
         // (Up/Down rows, Left/Right/Enter change, Esc closes).
         if self.prefs_open {
@@ -10199,7 +10417,7 @@ impl App {
                     return KeyOutcome::Handled;
                 }
             }
-        } else if self.find_bar.is_open() {
+        } else if self.find_bar.is_open() && self.find_field_focused {
             // Clipboard commands act on the focused field, not the text.
             if chord.cmd && !chord.alt && !chord.ctrl {
                 match chord.key {
@@ -11340,6 +11558,15 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                     self.apply_minimap_point(position.y as f32);
                 } else if drag_settled {
                     // Still settling: keep the click selection.
+                } else if self.mouse_down && self.find_drag_anchor.is_some() {
+                    // Click-drag selection inside the focused
+                    // find-bar field.
+                    if let (Some(anchor), Some(hit)) =
+                        (self.find_drag_anchor, self.find_field_char_at(position.x))
+                    {
+                        self.find_bar.set_focused_selection(anchor, hit);
+                        self.needs_redraw = true;
+                    }
                 } else if self.mouse_down {
                     if let Some((drag_tab, anchor)) = self.column_drag {
                         // Option+drag: live rectangular selection.
@@ -11392,6 +11619,7 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                         ElementState::Released => {
                             self.mouse_down = false;
                             self.drag_start = None;
+                            self.find_drag_anchor = None;
                             self.drag_anchor = None;
                             self.drag_tab = None;
                             self.drag_pane = None;
@@ -11572,6 +11800,74 @@ mod tests {
         let rows = context_rows(true, false);
         assert!(rows.iter().find(|r| r.label == "Copy").unwrap().enabled);
         assert!(!rows.iter().find(|r| r.label == "Paste").unwrap().enabled);
+    }
+
+    #[test]
+    fn find_bar_seeds_from_single_line_selection() {
+        let mut app = App::new(vec![], crate::UiOptions::default());
+        app.tabs.push(Tab::new(None));
+        app.active_tab_mut()
+            .editor
+            .insert("hello world\nsecond line\n");
+        // Single-line selection seeds the find field (all selected).
+        app.active_tab_mut()
+            .editor
+            .set_selection(Selection::new(0, 5));
+        app.open_find_bar(false);
+        assert_eq!(app.find_bar.find_input().text(), "hello");
+        assert!(app.find_bar.find_input().is_all_selected());
+        // Multiline selection does not reseed.
+        app.active_tab_mut()
+            .editor
+            .set_selection(Selection::new(0, 12));
+        app.open_find_bar(false);
+        assert_eq!(app.find_bar.find_input().text(), "hello");
+        // A bare caret does not reseed either.
+        app.active_tab_mut()
+            .editor
+            .set_selection(Selection::caret(2));
+        app.open_find_bar(false);
+        assert_eq!(app.find_bar.find_input().text(), "hello");
+    }
+
+    #[test]
+    fn menu_paste_and_copy_route_to_find_bar_not_editor() {
+        // Regression: macOS menu accelerators bypass winit, so
+        // dispatch_menu_event pasted into the buffer even with
+        // the find bar focused. Clipboard text may come from the
+        // system clipboard, so compare against clipboard_text().
+        let mut app = App::new(vec![], crate::UiOptions::default());
+        app.tabs.push(Tab::new(None));
+        app.active_tab_mut().editor.insert("buffer text");
+        app.open_find_bar(false);
+        app.internal_clipboard = "needle".to_string();
+        let expected = app.clipboard_text();
+        app.dispatch_menu_event("menu.paste");
+        assert_eq!(app.active_tab().editor.text(), "buffer text");
+        assert_eq!(app.find_bar.find_input().text(), expected);
+        // Copy routes the other way: field selection to clipboard.
+        app.find_bar.set_find_text("haystack");
+        app.dispatch_menu_event("menu.copy");
+        assert_eq!(app.internal_clipboard, "haystack");
+        assert_eq!(app.active_tab().editor.text(), "buffer text");
+    }
+
+    #[test]
+    fn menu_paste_follows_focus_to_editor_when_bar_unfocused() {
+        // The find bar can stay visible after the user clicks
+        // back into the text; paste must then land in the
+        // buffer at the caret, not in the (unfocused) field.
+        let mut app = App::new(vec![], crate::UiOptions::default());
+        app.tabs.push(Tab::new(None));
+        app.active_tab_mut().editor.insert("buffer");
+        app.open_find_bar(false);
+        assert!(app.find_field_focused);
+        app.find_field_focused = false; // clicked into the text
+        app.internal_clipboard = "XY".to_string();
+        let expected = app.clipboard_text();
+        app.dispatch_menu_event("menu.paste");
+        assert_eq!(app.active_tab().editor.text(), format!("buffer{expected}"));
+        assert_eq!(app.find_bar.find_input().text(), "");
     }
 
     #[test]

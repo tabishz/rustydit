@@ -76,6 +76,14 @@ impl LineInput {
         self.anchor = self.head;
     }
 
+    /// Sets the selection by anchor/head char indices (both
+    /// clamped), for mouse drag selection in the field.
+    pub fn set_selection(&mut self, anchor: usize, head: usize) {
+        let len = self.text.chars().count();
+        self.anchor = anchor.min(len);
+        self.head = head.min(len);
+    }
+
     fn chars(&self) -> Vec<char> {
         self.text.chars().collect()
     }
@@ -605,6 +613,11 @@ impl FindBarState {
         self.focused_input_mut().set_caret(at);
     }
 
+    /// Sets the focused field's selection (mouse drag in the field).
+    pub fn set_focused_selection(&mut self, anchor: usize, head: usize) {
+        self.focused_input_mut().set_selection(anchor, head);
+    }
+
     fn focused_input_mut(&mut self) -> &mut LineInput {
         match self.focus {
             FindFocus::Find => &mut self.find,
@@ -684,6 +697,13 @@ impl FindBarState {
         self.focus = FindFocus::Find;
         self.find.select_all();
         self.message = None;
+    }
+
+    /// Replaces the find field's text (Cmd+F seeding from the
+    /// editor selection), selecting it all for quick retyping.
+    pub fn set_find_text(&mut self, text: &str) {
+        self.find.set_text(text);
+        self.find.select_all();
     }
 
     /// `Cmd+Alt+F`: opens the bar if closed (focus moves to the
@@ -1328,6 +1348,26 @@ mod tests {
         assert_eq!(input.selection_range(), 0..2);
         input.move_word_right(false);
         assert_eq!(input.caret(), 4);
+    }
+
+    #[test]
+    fn line_input_set_selection_clamps_and_orders() {
+        let mut input = LineInput::new();
+        input.set_text("abcd");
+        input.set_selection(1, 3);
+        assert_eq!(input.selection_range(), 1..3);
+        assert_eq!(input.anchor(), 1);
+        assert_eq!(input.caret(), 3);
+        // Backwards drag: anchor stays, head moves left.
+        input.set_selection(3, 1);
+        assert_eq!(input.selection_range(), 1..3);
+        assert_eq!(input.anchor(), 3);
+        assert_eq!(input.caret(), 1);
+        // Out-of-range indices clamp to the text length.
+        input.set_selection(0, 99);
+        assert_eq!(input.selection_range(), 0..4);
+        input.set_selection(99, 99);
+        assert_eq!(input.selection_range(), 4..4);
     }
 
     #[test]
