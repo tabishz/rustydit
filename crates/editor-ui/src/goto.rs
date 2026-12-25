@@ -603,6 +603,21 @@ pub fn encoding_picker_items(current: crate::encoding::Encoding) -> Vec<PickerIt
         .collect()
 }
 
+pub fn line_ending_picker_items(current_crlf: bool) -> Vec<PickerItem> {
+    [("LF (Unix)", false), ("CRLF (Windows)", true)]
+        .iter()
+        .map(|&(name, crlf)| PickerItem::LineEnding {
+            name: name.to_string(),
+            detail: if crlf == current_crlf {
+                "current".to_string()
+            } else {
+                String::new()
+            },
+            crlf,
+        })
+        .collect()
+}
+
 pub fn language_picker_items(current: LanguageId) -> Vec<PickerItem> {
     ALL_LANGUAGES
         .iter()
@@ -690,6 +705,9 @@ pub enum PickerKind {
     /// Encoding picker (status bar): the input filters the
     /// encoding list.
     Encoding,
+    /// Line-ending picker (status bar): LF or CRLF for the
+    /// active buffer.
+    LineEnding,
 }
 
 /// One picker row: either a goto candidate or a palette command.
@@ -753,6 +771,16 @@ pub enum PickerItem {
         /// The encoding choosing this row applies to the tab.
         encoding: crate::encoding::Encoding,
     },
+    /// A line ending offered by the status-bar ending picker.
+    LineEnding {
+        /// Display name (`"LF (Unix)"` / `"CRLF (Windows)"`).
+        name: String,
+        /// `"current"` for the active buffer's dominant ending,
+        /// else empty.
+        detail: String,
+        /// The ending choosing this row converts the buffer to.
+        crlf: bool,
+    },
 }
 
 impl PickerItem {
@@ -767,6 +795,7 @@ impl PickerItem {
             PickerItem::GitBranch { name, .. } => name,
             PickerItem::GitBranchCreate { name } => name,
             PickerItem::Encoding { name, .. } => name,
+            PickerItem::LineEnding { name, .. } => name,
         }
     }
 
@@ -787,6 +816,7 @@ impl PickerItem {
             }
             PickerItem::GitBranchCreate { .. } => "new branch",
             PickerItem::Encoding { detail, .. } => detail,
+            PickerItem::LineEnding { detail, .. } => detail,
         }
     }
 }
@@ -932,6 +962,16 @@ impl PickerState {
     pub fn open_encoding(&mut self) {
         self.open = true;
         self.kind = PickerKind::Encoding;
+        self.input.set_text("");
+        self.items.clear();
+        self.selected = 0;
+    }
+
+    /// Opens the line-ending picker with an empty filter; App
+    /// sets the items (it knows the buffer's dominant ending).
+    pub fn open_line_ending(&mut self) {
+        self.open = true;
+        self.kind = PickerKind::LineEnding;
         self.input.set_text("");
         self.items.clear();
         self.selected = 0;
@@ -1278,6 +1318,21 @@ mod tests {
         assert!(labels.contains(&"UTF-16LE"), "{labels:?}");
         assert!(labels.contains(&"UTF-16BE"), "{labels:?}");
         assert!(!labels.contains(&"ASCII"), "{labels:?}");
+    }
+
+    #[test]
+    fn line_ending_picker_items_mark_current() {
+        let lf = line_ending_picker_items(false);
+        assert_eq!(lf.len(), 2);
+        assert_eq!(lf[0].label(), "LF (Unix)");
+        assert_eq!(lf[0].detail(), "current");
+        assert_eq!(lf[1].label(), "CRLF (Windows)");
+        assert_eq!(lf[1].detail(), "");
+        assert!(matches!(lf[0], PickerItem::LineEnding { crlf: false, .. }));
+        assert!(matches!(lf[1], PickerItem::LineEnding { crlf: true, .. }));
+        let crlf = line_ending_picker_items(true);
+        assert_eq!(crlf[0].detail(), "");
+        assert_eq!(crlf[1].detail(), "current");
     }
 
     #[test]

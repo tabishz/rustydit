@@ -1000,6 +1000,8 @@ struct App {
     /// Hitbox of the encoding label segment in the status
     /// bar; clicking it opens the Encoding picker.
     status_encoding_rect: Option<(f32, f32, f32, f32)>,
+    /// Line-ending label hitbox in the status bar.
+    status_ending_rect: Option<(f32, f32, f32, f32)>,
     /// Fractional mouse-wheel carry for picker scrolling
     /// (trackpad pixel deltas smaller than one row).
     picker_wheel_acc: f32,
@@ -1059,6 +1061,11 @@ struct App {
     completion: CompletionState,
     /// Hitboxes of rendered completion rows: (candidate idx, x, y, w, h).
     completion_rects: Vec<(usize, f32, f32, f32, f32)>,
+    /// Open editor context menu (right-click), if any.
+    context_menu: Option<ContextMenu>,
+    /// Context-menu row hitboxes from the last frame:
+    /// `(action, enabled, x, y, w, h)`.
+    context_rects: Vec<(ContextAction, bool, f32, f32, f32, f32)>,
     /// Editor revision right after an accept: suppresses the popup
     /// refresh triggered by the accept edit itself (the next typed
     /// char bumps the revision and re-enables completion).
@@ -1122,6 +1129,12 @@ struct App {
     /// Pane the current text drag started in (drag continuation
     /// resolves against it, not the focused pane).
     drag_pane: Option<u64>,
+    /// Physical press point of the current left-button press;
+    /// drag continuations within a few px of it are treated as
+    /// press jitter so a click-count selection (word/line)
+    /// is not shrunk by the synthetic/resting move event that
+    /// follows a press.
+    drag_start: Option<(f64, f64)>,
     /// A minimap drag is in progress (mouse held on the strip).
     minimap_drag: bool,
     /// Whether the theme setting is `"auto"` (follows the macOS
@@ -1454,6 +1467,7 @@ impl App {
             status_language_rect: None,
             status_branch_rect: None,
             status_encoding_rect: None,
+            status_ending_rect: None,
             picker_wheel_acc: 0.0,
             git_branches: Vec::new(),
             text_top: 0.0,
@@ -1485,6 +1499,8 @@ impl App {
             notice: startup_notice,
             completion: CompletionState::new(),
             completion_rects: Vec::new(),
+            context_menu: None,
+            context_rects: Vec::new(),
             completion_blocked_revision: None,
             git_info: GitInfo::default(),
             git_canonical: std::collections::HashMap::new(),
@@ -1510,6 +1526,7 @@ impl App {
             minimap_sampling: crate::panels::MinimapSampling::default(),
             drag_tab: None,
             drag_pane: None,
+            drag_start: None,
             minimap_drag: false,
             theme_auto,
             theme_name: options.theme.clone(),
@@ -1629,6 +1646,17 @@ impl App {
             .iter()
             .enumerate()
             .find_map(|(r, row)| row.iter().position(|p| p.id == id).map(|c| (r, c)))
+    }
+
+    /// Tab index shown in the pane with `id` (`pane_pos_of_id`
+    /// returns the grid position, not the tab — hit-testing
+    /// needs this).
+    fn pane_tab_of_id(&self, id: u64) -> Option<usize> {
+        self.panes
+            .iter()
+            .flatten()
+            .find(|pane| pane.id == id)
+            .map(|pane| pane.tab)
     }
 
     fn focus_pane_id_raw(&mut self, id: u64) {
@@ -2308,7 +2336,10 @@ impl App {
         self.picker.is_open()
             && matches!(
                 self.picker.kind(),
-                PickerKind::Language | PickerKind::GitBranch | PickerKind::Encoding
+                PickerKind::Language
+                    | PickerKind::GitBranch
+                    | PickerKind::Encoding
+                    | PickerKind::LineEnding
             )
     }
 
@@ -2872,6 +2903,14 @@ impl App {
                     &query,
                 )
             }
+            PickerKind::LineEnding => {
+                let query = self.picker.text().to_string();
+                let current = dominant_line_ending(self.active_tab().editor.buffer()) == "CRLF";
+                crate::goto::filter_picker_items(
+                    crate::goto::line_ending_picker_items(current),
+                    &query,
+                )
+            }
             // Fixed-result picker: keep the items App set once
             // (input edits do not rebuild definitions/references).
             PickerKind::Intel => self.picker.items().to_vec(),
@@ -2975,6 +3014,9 @@ impl App {
             PickerItem::GitBranchCreate { name } => self.switch_to_branch(&name, true),
             PickerItem::Encoding { encoding, .. } => {
                 self.set_active_encoding(encoding);
+            }
+            PickerItem::LineEnding { crlf, .. } => {
+                self.convert_line_endings_active(crlf);
             }
         }
         self.needs_redraw = true;
@@ -5367,6 +5409,24 @@ impl App {
         self.needs_redraw = true;
     }
 
+    fn open_line_ending_picker(&mut self) {
+        self.snippet_session = None;
+        self.preedit = None;
+        self.drag_anchor = None;
+        self.find_bar.close();
+        self.find_files.close();
+        self.close_python_console();
+        self.chord_tracker.clear();
+        self.hover.hide();
+        self.completion.close();
+        let current = dominant_line_ending(self.active_tab().editor.buffer()) == "CRLF";
+        self.picker.open_line_ending();
+        self.picker
+            .set_items(crate::goto::line_ending_picker_items(current));
+        self.picker_wheel_acc = 0.0;
+        self.needs_redraw = true;
+    }
+
     /// Applies an encoding choice to the active tab (used on
     /// the next save; the buffer text itself is unaffected).
     fn set_active_encoding(&mut self, encoding: crate::encoding::Encoding) {
@@ -6460,6 +6520,87 @@ impl App {
     /// Draws the goto/palette picker rows (input + up to
     /// `PICKER_RENDERED` items) below the find bar, registering
     /// click hitboxes. No-op (and no hitboxes) while closed.
+    /// Draws the right-click context menu (topmost overlay at
+    /// its anchor, clamped into the window).
+    fn draw_context_menu(
+        &mut self,
+        quads: &mut Quads,
+        line_buffer: &mut Buffer,
+        width: f32,
+        height: f32,
+    ) {
+        self.context_rects.clear();
+        let Some(menu) = self.context_menu.as_ref() else {
+            return;
+        };
+        let (ox, oy, rows) = (menu.x, menu.y, menu.rows.clone());
+        let theme = self.theme;
+        let line_h = self.line_height();
+        let pad = self.padding();
+        let cw = self.char_width.max(1.0);
+        let scale = self.scale as f32;
+        let longest = rows
+            .iter()
+            .map(|r| r.label.chars().count())
+            .max()
+            .unwrap_or(0) as f32;
+        let mw = longest * cw + pad * 2.0;
+        let mh = rows.len() as f32 * line_h + pad;
+        let x = ox.min((width - mw).max(0.0));
+        let y = oy.min((height - mh).max(0.0));
+        quads.rect(x, y, mw, mh, theme.rgba(theme.chrome_background));
+        let mut border = theme.rgba(theme.foreground);
+        border[3] = 0.35;
+        let bw = (1.0 * scale).max(1.0);
+        quads.rect(x, y, mw, bw, border);
+        quads.rect(x, y + mh - bw, mw, bw, border);
+        quads.rect(x, y, bw, mh, border);
+        quads.rect(x + mw - bw, y, bw, mh, border);
+        let (mx, my) = (self.mouse_pos.0 as f32, self.mouse_pos.1 as f32);
+        let fg = Color::rgb(
+            theme.foreground[0],
+            theme.foreground[1],
+            theme.foreground[2],
+        );
+        let dim = Color::rgba(
+            theme.foreground[0],
+            theme.foreground[1],
+            theme.foreground[2],
+            120,
+        );
+        let attrs = self.default_attrs();
+        for (i, row) in rows.iter().enumerate() {
+            let ry = y + pad * 0.5 + i as f32 * line_h;
+            self.context_rects
+                .push((row.action, row.enabled, x, ry, mw, line_h));
+            let hovered = row.enabled && mx >= x && mx < x + mw && my >= ry && my < ry + line_h;
+            if hovered {
+                quads.rect(
+                    x + bw,
+                    ry,
+                    mw - 2.0 * bw,
+                    line_h,
+                    theme.rgba(theme.selection),
+                );
+            }
+            let color = if row.enabled { fg } else { dim };
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                line_buffer,
+                &mut self.atlas,
+                quads,
+                &[(row.label.to_string(), color)],
+                &attrs,
+                x + pad,
+                ry,
+                mw - pad * 2.0,
+                line_h,
+                None,
+            );
+        }
+    }
+
     fn draw_picker(&mut self, quads: &mut Quads, line_buffer: &mut Buffer, width: f32, y0: f32) {
         self.picker_rects.clear();
         if !self.picker.is_open() {
@@ -6492,6 +6633,7 @@ impl App {
             PickerKind::Snippet => "Snippet:",
             PickerKind::GitBranch => "Branch:",
             PickerKind::Encoding => "Encoding:",
+            PickerKind::LineEnding => "Line endings:",
         };
         let prompt_w = prompt.chars().count() as f32 * cw + pad * 0.5;
         draw_segments(
@@ -6539,6 +6681,7 @@ impl App {
                 PickerKind::Snippet => "type to filter snippets",
                 PickerKind::GitBranch => "type to filter, or name a new branch",
                 PickerKind::Encoding => "type to filter encodings",
+                PickerKind::LineEnding => "choose LF or CRLF",
             },
         );
         let hint = "↑↓ navigate  Enter open  Esc close";
@@ -8471,6 +8614,16 @@ impl App {
                 height - status_h,
                 status_h,
             ));
+            // Line-ending hitbox: after the encoding label.
+            let before_ending = format!("{before_encoding}{}    ", status_encoding.label());
+            self.status_ending_rect = Some(status_language_rect(
+                pad,
+                self.char_width,
+                &before_ending,
+                status_ending,
+                height - status_h,
+                status_h,
+            ));
             // Branch hitbox: everything before the git segment
             // is the prefix for the same rect helper.
             self.status_branch_rect = if self.git_info.branch.is_some() {
@@ -8491,6 +8644,25 @@ impl App {
             } else {
                 None
             };
+            // Opaque status-bar background, drawn late (over
+            // panes/sidebar/minimap) so nothing paints through
+            // it, plus a hairline separator on its top edge.
+            quads.rect(
+                0.0,
+                height - status_h,
+                width,
+                status_h,
+                theme.rgba(theme.chrome_background),
+            );
+            let mut sep = theme.rgba(theme.foreground);
+            sep[3] = 0.35;
+            quads.rect(
+                0.0,
+                height - status_h,
+                width,
+                (1.0 * self.scale as f32).max(1.0),
+                sep,
+            );
             draw_segments(
                 &mut self.font_system,
                 &mut self.swash,
@@ -8509,6 +8681,7 @@ impl App {
             self.status_language_rect = None;
             self.status_branch_rect = None;
             self.status_encoding_rect = None;
+            self.status_ending_rect = None;
         }
 
         // --- Find & replace bar (rows above the text area) ----------
@@ -8537,6 +8710,7 @@ impl App {
         );
         self.draw_hover(&mut quads, &mut line_buffer, width, height);
         self.draw_completion(&mut quads, &mut line_buffer, width, height);
+        self.draw_context_menu(&mut quads, &mut line_buffer, width, height);
         // Bottom Python console panel (above the status bar;
         // disjoint from the text area by the height reserve).
         self.draw_python_console(&mut quads, &mut line_buffer, width, height, status_h);
@@ -8794,7 +8968,7 @@ impl App {
     /// nearest line.
     fn char_at_point_pane(&self, x: f64, y: f64) -> Option<(u64, usize, usize)> {
         let pid = self.pane_at_point(x, y);
-        let (_, tab_idx) = self.pane_pos_of_id(pid)?;
+        let tab_idx = self.pane_tab_of_id(pid)?;
         let infos = self.infos_for_pane(pid)?;
         let ch = self.char_in_infos(infos, tab_idx, x, y)?;
         Some((pid, tab_idx, ch))
@@ -8803,7 +8977,7 @@ impl App {
     /// Maps a point to a char in a specific pane (drag
     /// continuation stays in the pane the drag started in).
     fn char_at_point_in_pane(&self, pid: u64, x: f64, y: f64) -> Option<usize> {
-        let (_, tab_idx) = self.pane_pos_of_id(pid)?;
+        let tab_idx = self.pane_tab_of_id(pid)?;
         let infos = self.infos_for_pane(pid)?;
         self.char_in_infos(infos, tab_idx, x, y)
     }
@@ -9029,6 +9203,55 @@ impl App {
         }
     }
 
+    /// Right-press in the editor area: opens the context menu.
+    /// A press inside the current selection keeps it; elsewhere
+    /// the caret moves to the press point first.
+    fn on_context_menu(&mut self, x: f64, y: f64) {
+        if self.picker.is_open() || self.find_bar.is_open() || self.find_files.is_open() {
+            return;
+        }
+        let Some((hit_pane, _hit_tab, hit)) = self.char_at_point_pane(x, y) else {
+            return;
+        };
+        if self.focused_pane_id() != hit_pane {
+            self.focus_pane_id(hit_pane);
+        }
+        let has_selection = {
+            let editor = &mut self.active_tab_mut().editor;
+            let inside = editor.primary_selection().is_some_and(|s| {
+                let r = s.range();
+                !s.is_caret() && hit >= r.start && hit < r.end
+            });
+            if !inside {
+                editor.set_selection(Selection::caret(hit));
+            }
+            editor.primary_selection().is_some_and(|s| !s.is_caret())
+        };
+        self.drag_anchor = None;
+        self.column_drag = None;
+        let has_clipboard = !self.clipboard_text().is_empty();
+        self.context_menu = Some(ContextMenu {
+            x: x as f32,
+            y: y as f32,
+            rows: context_rows(has_selection, has_clipboard),
+        });
+        self.needs_redraw = true;
+    }
+
+    /// Runs a context-menu action on the active tab.
+    fn execute_context_action(&mut self, action: ContextAction) {
+        match action {
+            ContextAction::Cut => {
+                self.copy_selection();
+                self.edit_active(|e| e.delete_selection());
+            }
+            ContextAction::Copy => self.copy_selection(),
+            ContextAction::Paste => self.paste(),
+            ContextAction::SelectAll => self.move_active(|e| e.select_all()),
+        }
+        self.needs_redraw = true;
+    }
+
     fn on_mouse_down(&mut self, x: f64, y: f64) {
         // Any click ends a snippet field session.
         self.snippet_session = None;
@@ -9048,6 +9271,26 @@ impl App {
                 return;
             }
             self.completion.close();
+        }
+        // Context-menu row click executes; any other press
+        // closes the menu and falls through to normal routing.
+        if self.context_menu.is_some() {
+            let (xf, yf) = (x as f32, y as f32);
+            let hit = self
+                .context_rects
+                .iter()
+                .find(|(_, _, rx, ry, rw, rh)| {
+                    xf >= *rx && xf < rx + rw && yf >= *ry && yf < ry + rh
+                })
+                .map(|(action, enabled, ..)| (*action, *enabled));
+            self.context_menu = None;
+            if let Some((action, enabled)) = hit {
+                if enabled {
+                    self.execute_context_action(action);
+                }
+                self.needs_redraw = true;
+                return;
+            }
         }
         // Picker hitboxes win over every other region: the
         // bottom-anchored picker overlaps the sidebar and
@@ -9112,6 +9355,14 @@ impl App {
             let (xf, yf) = (x as f32, y as f32);
             if xf >= ex && xf < ex + ew && yf >= ey && yf < ey + eh {
                 self.open_encoding_picker();
+                return;
+            }
+        }
+        // Status-bar line-ending label: opens the LF/CRLF picker.
+        if let Some((lx, ly, lw, lh)) = self.status_ending_rect {
+            let (xf, yf) = (x as f32, y as f32);
+            if xf >= lx && xf < lx + lw && yf >= ly && yf < ly + lh {
+                self.open_line_ending_picker();
                 return;
             }
         }
@@ -9317,6 +9568,59 @@ fn physical_letter(code: winit::keyboard::KeyCode) -> Option<char> {
         KeyCode::KeyZ => 'z',
         _ => return None,
     })
+}
+
+/// One action row in the editor-area context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextAction {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
+/// A context-menu row: label, action, and whether it is
+/// currently enabled (shown dimmed when not).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContextRow {
+    label: &'static str,
+    action: ContextAction,
+    enabled: bool,
+}
+
+/// Builds the context-menu rows for the current selection /
+/// clipboard state (pure, for testing).
+fn context_rows(has_selection: bool, has_clipboard: bool) -> Vec<ContextRow> {
+    vec![
+        ContextRow {
+            label: "Cut",
+            action: ContextAction::Cut,
+            enabled: has_selection,
+        },
+        ContextRow {
+            label: "Copy",
+            action: ContextAction::Copy,
+            enabled: has_selection,
+        },
+        ContextRow {
+            label: "Paste",
+            action: ContextAction::Paste,
+            enabled: has_clipboard,
+        },
+        ContextRow {
+            label: "Select All",
+            action: ContextAction::SelectAll,
+            enabled: true,
+        },
+    ]
+}
+
+/// Open context menu: anchor point (physical px, clamped at
+/// draw time) plus its rows.
+struct ContextMenu {
+    x: f32,
+    y: f32,
+    rows: Vec<ContextRow>,
 }
 
 /// Outcome of a key press for the event loop.
@@ -10920,11 +11224,22 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                     // into the picker resumes from here).
                     self.chord_guard.on_release(&key.physical_key);
                 } else if key.state == ElementState::Pressed {
-                    let outcome = self.on_key(&key);
-                    if matches!(outcome, KeyOutcome::Quit) && self.confirm_quit() {
-                        self.write_session();
-                        event_loop.exit();
-                        return;
+                    // An open context menu is dismissed by any
+                    // key; Escape is swallowed by the dismissal
+                    // itself, other keys then run normally.
+                    let menu_esc = self.context_menu.is_some()
+                        && matches!(key.logical_key, Key::Named(NamedKey::Escape));
+                    if self.context_menu.is_some() {
+                        self.context_menu = None;
+                        self.needs_redraw = true;
+                    }
+                    if !menu_esc {
+                        let outcome = self.on_key(&key);
+                        if matches!(outcome, KeyOutcome::Quit) && self.confirm_quit() {
+                            self.write_session();
+                            event_loop.exit();
+                            return;
+                        }
                     }
                 }
             }
@@ -11013,40 +11328,56 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                         self.hover.hide();
                     }
                 }
+                // Press jitter: a move within a few px of the
+                // press point right after mouse-down must not
+                // run drag continuation (it would shrink a
+                // double-click word selection to anchor..hit).
+                let drag_settled = self.mouse_down
+                    && self.drag_start.is_some_and(|(sx, sy)| {
+                        (position.x - sx).abs() < 4.0 && (position.y - sy).abs() < 4.0
+                    });
                 if self.minimap_drag {
                     self.apply_minimap_point(position.y as f32);
-                } else if self.mouse_down && self.column_drag.is_some() {
-                    // Option+drag: live rectangular selection.
-                    let (drag_tab, anchor) = self.column_drag.unwrap();
-                    if let Some(hit) = self.char_at_point_for_tab(drag_tab, position.x, position.y)
-                    {
-                        if hit != anchor {
+                } else if drag_settled {
+                    // Still settling: keep the click selection.
+                } else if self.mouse_down {
+                    if let Some((drag_tab, anchor)) = self.column_drag {
+                        // Option+drag: live rectangular selection.
+                        if let Some(hit) =
+                            self.char_at_point_for_tab(drag_tab, position.x, position.y)
+                        {
+                            if hit != anchor {
+                                if let Some(tab) = self.tabs.get_mut(drag_tab) {
+                                    let set = crate::column::rect_selections(
+                                        tab.editor.buffer(),
+                                        anchor,
+                                        hit,
+                                    );
+                                    tab.editor.set_selections(set);
+                                }
+                                self.needs_redraw = true;
+                            }
+                        }
+                    } else {
+                        let drag_tab = self.drag_tab.unwrap_or(self.active_idx());
+                        let drag_pane = self.drag_pane.unwrap_or_else(|| self.focused_pane_id());
+                        if let (Some(anchor), Some(hit)) = (
+                            self.drag_anchor,
+                            self.char_at_point_in_pane(drag_pane, position.x, position.y),
+                        ) {
                             if let Some(tab) = self.tabs.get_mut(drag_tab) {
-                                let set = crate::column::rect_selections(
-                                    tab.editor.buffer(),
-                                    anchor,
-                                    hit,
-                                );
-                                tab.editor.set_selections(set);
+                                tab.editor.set_selection(Selection::new(anchor, hit));
                             }
                             self.needs_redraw = true;
                         }
                     }
-                } else if self.mouse_down {
-                    let drag_tab = self.drag_tab.unwrap_or(self.active_idx());
-                    let drag_pane = self.drag_pane.unwrap_or_else(|| self.focused_pane_id());
-                    if let (Some(anchor), Some(hit)) = (
-                        self.drag_anchor,
-                        self.char_at_point_in_pane(drag_pane, position.x, position.y),
-                    ) {
-                        if let Some(tab) = self.tabs.get_mut(drag_tab) {
-                            tab.editor.set_selection(Selection::new(anchor, hit));
-                        }
-                        self.needs_redraw = true;
-                    }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Right && state == ElementState::Pressed {
+                    let (x, y) = self.mouse_pos;
+                    self.on_context_menu(x, y);
+                }
                 if button == MouseButton::Middle && state == ElementState::Pressed {
                     self.on_tab_middle_click();
                 }
@@ -11054,11 +11385,13 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                     match state {
                         ElementState::Pressed => {
                             self.mouse_down = true;
+                            self.drag_start = Some(self.mouse_pos);
                             let (x, y) = self.mouse_pos;
                             self.on_mouse_down(x, y);
                         }
                         ElementState::Released => {
                             self.mouse_down = false;
+                            self.drag_start = None;
                             self.drag_anchor = None;
                             self.drag_tab = None;
                             self.drag_pane = None;
@@ -11073,6 +11406,7 @@ impl ApplicationHandler<muda::MenuEvent> for App {
                 self.needs_redraw = true;
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                self.context_menu = None;
                 self.hover.hide();
                 let line_h = self.line_height();
                 let dy_px = match delta {
@@ -11204,6 +11538,40 @@ mod tests {
         // Close on the only pane is a no-op.
         app.close_focused_pane();
         assert_eq!(app.pane_count(), 1);
+    }
+
+    #[test]
+    fn pane_tab_of_id_returns_tab_not_grid_column() {
+        // Regression: hit-testing destructured pane_pos_of_id
+        // (row, col) as (_, tab), so with the active tab past
+        // index 0 clicks/drags/word-selection ran against the
+        // wrong buffer and often did nothing at all.
+        let mut app = App::new(vec![], crate::UiOptions::default());
+        app.tabs.push(Tab::new(None));
+        app.tabs.push(Tab::new(None));
+        app.panes = vec![vec![
+            Pane::new(901, 2),
+            Pane::new(902, 0),
+            Pane::new(903, 1),
+        ]];
+        assert_eq!(app.pane_tab_of_id(901), Some(2));
+        assert_eq!(app.pane_tab_of_id(902), Some(0));
+        assert_eq!(app.pane_tab_of_id(903), Some(1));
+        assert_eq!(app.pane_tab_of_id(999), None);
+    }
+
+    #[test]
+    fn context_rows_enablement_follows_selection_and_clipboard() {
+        assert!(context_rows(true, true).iter().all(|r| r.enabled));
+        let rows = context_rows(false, false);
+        let enabled = |label: &str| rows.iter().find(|r| r.label == label).unwrap().enabled;
+        assert!(!enabled("Cut"));
+        assert!(!enabled("Copy"));
+        assert!(!enabled("Paste"));
+        assert!(enabled("Select All"));
+        let rows = context_rows(true, false);
+        assert!(rows.iter().find(|r| r.label == "Copy").unwrap().enabled);
+        assert!(!rows.iter().find(|r| r.label == "Paste").unwrap().enabled);
     }
 
     #[test]

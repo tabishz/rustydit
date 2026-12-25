@@ -129,6 +129,31 @@ fn buffer_word_helpers() {
 }
 
 #[test]
+fn word_range_at_handles_php_sigils_and_arrow() {
+    let text = "if ($conn->connect_error) {\n$message = $conn->connect_error;\n}\n";
+    let buf = Buffer::from_text(text);
+    // `$conn`: the range covers `conn` only (sigil excluded) —
+    // regression case: double-click on `$conn` selected nothing.
+    assert_eq!(buf.slice(buf.word_range_at(5)), "conn");
+    assert_eq!(buf.slice(buf.word_range_at(8)), "conn"); // last `n`
+    // `connect_error` after `->` (underscore is a word char).
+    let ce = text.find("connect_error").unwrap();
+    assert_eq!(buf.slice(buf.word_range_at(ce)), "connect_error");
+    assert_eq!(buf.slice(buf.word_range_at(ce + 3)), "connect_error");
+    assert_eq!(buf.slice(buf.word_range_at(ce + 12)), "connect_error"); // last `r`
+    // `$message` on the next line.
+    let m = text.find("message").unwrap();
+    assert_eq!(buf.slice(buf.word_range_at(m + 2)), "message");
+    // On the `$` itself there is no word.
+    assert!(buf.word_range_at(4).is_empty());
+    // Just after `conn` on the `-` the just-after-word rule gives
+    // `conn`; on the `>` the range is empty.
+    let arrow = text.find("->").unwrap();
+    assert_eq!(buf.slice(buf.word_range_at(arrow)), "conn");
+    assert!(buf.word_range_at(arrow + 1).is_empty());
+}
+
+#[test]
 fn selection_set_normalization() {
     // Sorted, overlapping merged (direction of the incoming non-caret
     // selection wins), last input is primary even after merging.
