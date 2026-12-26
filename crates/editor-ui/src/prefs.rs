@@ -1,14 +1,16 @@
 //! Preferences window state (pure logic; rendering and font
 //! reloading live in `app.rs`).
 //!
-//! The panel has seven rows — Theme, Font family, Font size, Tab
-//! size, Indentation, Whitespace, Terminal command — navigated
-//! with Up/Down (or Tab), changed with Left/Right (or Enter to
-//! cycle forward; on the boolean rows Enter toggles). Font size
-//! also responds to `+`/`-`. All setting changes apply immediately
-//! and persist to `settings.json`. The Terminal row is an action,
-//! not a setting: activating it installs the `rustydit` terminal
-//! command (see [`install_terminal_command`]).
+//! The panel has nine rows — Theme, Font family, Font size,
+//! Sidebar font family, Sidebar font size, Tab size, Indentation,
+//! Whitespace, Terminal command — navigated with Up/Down (or
+//! Tab), changed with Left/Right (or Enter to cycle forward; on
+//! the boolean rows Enter toggles). The focused font-size row's
+//! `+`/`-` keys zoom that surface (editor vs sidebar). All setting
+//! changes apply immediately and persist to `settings.json`. The
+//! Terminal row is an action, not a setting: activating it
+//! installs the `rustydit` terminal command (see
+//! [`install_terminal_command`]).
 
 /// Which preferences row is currently focused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +18,10 @@ pub enum PrefRow {
     Theme,
     FontFamily,
     FontSize,
+    /// Sidebar tree font family (independent of the editor font).
+    SidebarFontFamily,
+    /// Sidebar tree font size (independent of the editor size).
+    SidebarFontSize,
     TabSize,
     Indentation,
     Whitespace,
@@ -26,10 +32,12 @@ pub enum PrefRow {
 
 impl PrefRow {
     /// All rows in display order.
-    pub const ALL: [PrefRow; 7] = [
+    pub const ALL: [PrefRow; 9] = [
         PrefRow::Theme,
         PrefRow::FontFamily,
         PrefRow::FontSize,
+        PrefRow::SidebarFontFamily,
+        PrefRow::SidebarFontSize,
         PrefRow::TabSize,
         PrefRow::Indentation,
         PrefRow::Whitespace,
@@ -42,6 +50,8 @@ impl PrefRow {
             PrefRow::Theme => "Theme",
             PrefRow::FontFamily => "Font",
             PrefRow::FontSize => "Font size",
+            PrefRow::SidebarFontFamily => "Sidebar font",
+            PrefRow::SidebarFontSize => "Sidebar size",
             PrefRow::TabSize => "Tab size",
             PrefRow::Indentation => "Indent",
             PrefRow::Whitespace => "Whitespace",
@@ -59,14 +69,18 @@ pub struct PrefsState {
     pub theme_index: usize,
     /// Index into the font family choices list.
     pub font_index: usize,
+    /// Index into the sidebar font family choices list (the same
+    /// scanned list as the editor font).
+    pub sidebar_font_index: usize,
 }
 
 impl PrefsState {
-    pub fn new(theme_index: usize, font_index: usize) -> Self {
+    pub fn new(theme_index: usize, font_index: usize, sidebar_font_index: usize) -> Self {
         PrefsState {
             row: PrefRow::Theme,
             theme_index,
             font_index,
+            sidebar_font_index,
         }
     }
 
@@ -102,7 +116,11 @@ impl PrefsState {
         match self.row {
             PrefRow::Theme => self.theme_index = Self::cycle(self.theme_index, delta, theme_len),
             PrefRow::FontFamily => self.font_index = Self::cycle(self.font_index, delta, font_len),
+            PrefRow::SidebarFontFamily => {
+                self.sidebar_font_index = Self::cycle(self.sidebar_font_index, delta, font_len)
+            }
             PrefRow::FontSize
+            | PrefRow::SidebarFontSize
             | PrefRow::TabSize
             | PrefRow::Indentation
             | PrefRow::Whitespace
@@ -324,12 +342,16 @@ mod tests {
 
     #[test]
     fn row_navigation_wraps() {
-        let mut prefs = PrefsState::new(0, 0);
+        let mut prefs = PrefsState::new(0, 0, 0);
         assert_eq!(prefs.row, PrefRow::Theme);
         prefs.move_row(true);
         assert_eq!(prefs.row, PrefRow::FontFamily);
         prefs.move_row(true);
         assert_eq!(prefs.row, PrefRow::FontSize);
+        prefs.move_row(true);
+        assert_eq!(prefs.row, PrefRow::SidebarFontFamily);
+        prefs.move_row(true);
+        assert_eq!(prefs.row, PrefRow::SidebarFontSize);
         prefs.move_row(true);
         assert_eq!(prefs.row, PrefRow::TabSize);
         prefs.move_row(true);
@@ -353,7 +375,7 @@ mod tests {
         assert_eq!(PrefsState::cycle(0, -1, 3), 2);
         assert_eq!(PrefsState::cycle(2, 1, 3), 0);
         assert_eq!(PrefsState::cycle(5, 1, 0), 0, "empty list stays at 0");
-        let mut prefs = PrefsState::new(0, 1);
+        let mut prefs = PrefsState::new(0, 1, 0);
         prefs.cycle_focused(-1, 4, 3);
         assert_eq!(prefs.theme_index, 3);
         prefs.move_row(true);
@@ -362,6 +384,19 @@ mod tests {
         prefs.move_row(true);
         prefs.cycle_focused(1, 4, 3);
         assert_eq!(prefs.font_index, 2, "font-size row does not cycle lists");
+        // Sidebar font cycles its own index; its size row does not.
+        prefs.move_row(true);
+        assert_eq!(prefs.row, PrefRow::SidebarFontFamily);
+        prefs.cycle_focused(-1, 4, 3);
+        assert_eq!(prefs.sidebar_font_index, 2);
+        assert_eq!(prefs.font_index, 2, "editor font index untouched");
+        prefs.move_row(true);
+        assert_eq!(prefs.row, PrefRow::SidebarFontSize);
+        prefs.cycle_focused(1, 4, 3);
+        assert_eq!(
+            prefs.sidebar_font_index, 2,
+            "sidebar-size row does not cycle lists"
+        );
         // Tab size / Indentation rows also leave list indices alone.
         prefs.move_row(true);
         prefs.cycle_focused(1, 4, 3);

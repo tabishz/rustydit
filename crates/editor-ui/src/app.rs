@@ -867,6 +867,28 @@ fn draw_segments(
     laid_width
 }
 
+/// UV rect for file-icon `stem` in the glyph atlas, packing its
+/// rasterized bitmap on first use (and again after any atlas
+/// reset cleared `rects`). `None` when the icon cannot rasterize
+/// or the atlas is full (the caller then draws no icon that
+/// frame). Free function over the two atlas fields so tab-bar
+/// drawing can call it while iterating `self.tabs`.
+fn icon_uv_rect(
+    atlas: &mut Atlas,
+    rects: &mut std::collections::HashMap<String, (u32, u32, u32, u32)>,
+    stem: &str,
+) -> Option<([f32; 2], [f32; 2])> {
+    if let Some(&(x, y, w, h)) = rects.get(stem) {
+        return Some(atlas.uv_rect(x, y, w, h));
+    }
+    let pixels = crate::fileicons::rasterize(stem)?;
+    let side = crate::fileicons::ICON_PIXELS;
+    let (x, y) = atlas.pack(side, side)?;
+    atlas.put_color(x, y, side, side, &pixels);
+    rects.insert(stem.to_string(), (x, y, side, side));
+    Some(atlas.uv_rect(x, y, side, side))
+}
+
 /// Shapes `segments` into `line_buffer` (no rendering yet), collecting
 /// glyph hitboxes into `bounds`. Split from rendering so selection /
 /// highlight rects can be queued before the glyphs that sit on them.
@@ -960,6 +982,9 @@ struct App {
     swash: SwashCache,
     syntax: SyntaxEngine,
     atlas: Atlas,
+    /// Packed Material-icon texel rects by SVG stem; cleared
+    /// whenever the atlas resets (icons re-pack on next draw).
+    icon_rects: std::collections::HashMap<String, (u32, u32, u32, u32)>,
     theme: Theme,
     /// The font family the layout code names explicitly
     /// (`Family::Name(name)`), or `None` for the generic
@@ -968,6 +993,11 @@ struct App {
     named_family: Option<&'static str>,
     /// The font family setting (persisted to `settings.json`).
     font_family: String,
+    /// Sidebar counterpart of `named_family`.
+    sidebar_named_family: Option<&'static str>,
+    /// Sidebar font family setting (persisted to
+    /// `settings.json`; follows the editor family until changed).
+    sidebar_font_family: String,
     /// Font size at startup (the Cmd+0 zoom-reset target).
     base_font_size: f32,
     /// Global indent width in columns (1..=16).
@@ -1003,6 +1033,9 @@ struct App {
     /// Font-size `[-]`/`[+]` hitboxes from the last prefs draw.
     prefs_size_minus_rect: Option<(f32, f32, f32, f32)>,
     prefs_size_plus_rect: Option<(f32, f32, f32, f32)>,
+    /// Sidebar font-size `[-]`/`[+]` hitboxes from the last draw.
+    prefs_sidebar_size_minus_rect: Option<(f32, f32, f32, f32)>,
+    prefs_sidebar_size_plus_rect: Option<(f32, f32, f32, f32)>,
     /// Paths forwarded over IPC before the window finished
     /// starting; drained into tabs in `resumed`.
     pending_ipc_paths: Vec<PathBuf>,
@@ -1012,6 +1045,8 @@ struct App {
     scale: f64,
     size_phys: (u32, u32),
     char_width: f32,
+    /// Sidebar monospace advance at the sidebar font/size.
+    sidebar_char_width: f32,
     modifiers: ModifiersState,
     mouse_pos: (f64, f64),
     mouse_down: bool,
@@ -1200,6 +1235,9 @@ struct App {
     theme_name: String,
     /// Logical font size in points from the options.
     font_size: f32,
+    /// Sidebar tree font size in points, independent of the
+    /// editor size once customized.
+    sidebar_font_size: f32,
     /// Data directory for `keybindings.json`/`session.json`/
     /// `themes/`; `None` disables file-backed persistence.
     data_dir: Option<PathBuf>,
@@ -1281,17 +1319,23 @@ struct App {
     py_console_window_start: usize,
 }
 
-/// Loads the editor font system for `family`.
+/// Loads one font system containing both the editor and sidebar
+/// families.
 ///
-/// Menlo takes the direct-load fast path (a Menlo.ttc load into a
-/// fresh fontdb, no system scan) when present and parseable; any
-/// other family needs the full system scan (only ever paid on an
-/// explicit non-Menlo request, never on the default startup path).
-/// Returns the system plus the family the layout should name
-/// explicitly (`Some(family)`/`Some("Menlo")` fallback), or `None`
-/// when even Menlo is unavailable (generic monospace then). An
-/// unknown family falls back to Menlo so text always renders.
-fn load_font_system_for(family: &str) -> (FontSystem, Option<String>) {
+/// Both-Menlo takes the direct-load fast path (a Menlo.ttc load
+/// into a fresh fontdb, no system scan) when present and
+/// parseable; any other requested family needs the full system
+/// scan (only ever paid on an explicit non-Menlo request, never
+/// on the default startup path where the sidebar follows the
+/// editor). Returns the system plus the family each surface
+/// should name explicitly (`Some(family)`/`Some("Menlo")`
+/// fallback), or `None` when even Menlo is unavailable (generic
+/// monospace then). An unknown family falls back to Menlo so text
+/// always renders.
+fn load_font_system_for_two(
+    editor_family: &str,
+    sidebar_family: &str,
+) -> (FontSystem, Option<String>, Option<String>) {
     let menlo_path = Path::new("/System/Library/Fonts/Menlo.ttc");
     let load_menlo_direct = |menlo_path: &Path| -> Option<FontSystem> {
         let bytes = std::fs::read(menlo_path).ok()?;
@@ -1311,42 +1355,67 @@ fn load_font_system_for(family: &str) -> (FontSystem, Option<String>) {
             FontSystem::new_with_locale_and_db(locale, db)
         })
     };
-    let menlo_fallback =
-        |menlo_path: &Path| -> Option<String> { menlo_path.exists().then(|| "Menlo".to_string()) };
-    if family.eq_ignore_ascii_case("Menlo") {
+    let menlo_fallback = |menlo_path: &Path| menlo_path.exists().then(|| "Menlo".to_string());
+    let is_menlo = |family: &str| family.eq_ignore_ascii_case("Menlo");
+    if is_menlo(editor_family) && is_menlo(sidebar_family) {
         return match load_menlo_direct(menlo_path) {
-            Some(system) => (system, Some("Menlo".to_string())),
-            None => (FontSystem::new(), menlo_fallback(menlo_path)),
+            Some(system) => (system, Some("Menlo".to_string()), Some("Menlo".to_string())),
+            None => {
+                let fallback = menlo_fallback(menlo_path);
+                (FontSystem::new(), fallback.clone(), fallback)
+            }
         };
     }
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
-    let found = db
-        .query(&fontdb::Query {
-            families: &[fontdb::Family::Name(family)],
+    // Menlo may not be part of the system scan on every setup;
+    // load it directly when available so it can serve as the
+    // fallback (and as an explicitly requested surface font).
+    let has_menlo = |db: &fontdb::Database| {
+        db.query(&fontdb::Query {
+            families: &[fontdb::Family::Name("Menlo")],
             stretch: fontdb::Stretch::Normal,
             style: fontdb::Style::Normal,
             weight: fontdb::Weight::NORMAL,
         })
-        .is_some();
-    if found {
-        db.set_monospace_family(family);
-        let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
-        return (
-            FontSystem::new_with_locale_and_db(locale, db),
-            Some(family.to_string()),
-        );
+        .is_some()
+    };
+    if !has_menlo(&db)
+        && let Ok(bytes) = std::fs::read(menlo_path)
+    {
+        db.load_font_data(bytes);
     }
-    match load_menlo_direct(menlo_path) {
-        Some(system) => (system, Some("Menlo".to_string())),
-        None => {
-            let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
-            (
-                FontSystem::new_with_locale_and_db(locale, db),
-                menlo_fallback(menlo_path),
-            )
+    let resolve = |db: &fontdb::Database, family: &str| -> Option<String> {
+        let found = db
+            .query(&fontdb::Query {
+                families: &[fontdb::Family::Name(family)],
+                stretch: fontdb::Stretch::Normal,
+                style: fontdb::Style::Normal,
+                weight: fontdb::Weight::NORMAL,
+            })
+            .is_some();
+        if found {
+            Some(family.to_string())
+        } else if has_menlo(db) {
+            Some("Menlo".to_string())
+        } else {
+            menlo_fallback(menlo_path)
         }
-    }
+    };
+    let named_editor = resolve(&db, editor_family);
+    let named_sidebar = resolve(&db, sidebar_family);
+    db.set_monospace_family(
+        named_editor
+            .clone()
+            .or_else(|| named_sidebar.clone())
+            .unwrap_or_else(|| "Menlo".to_string()),
+    );
+    let locale = sys_locale::get_locale().unwrap_or_else(|| "en-US".to_string());
+    (
+        FontSystem::new_with_locale_and_db(locale, db),
+        named_editor,
+        named_sidebar,
+    )
 }
 
 /// Leaks a font family name to feed `Attrs<'static>`/`Family::Name`.
@@ -1391,8 +1460,15 @@ impl App {
         // Menlo (CJK, colour emoji, rare symbols) are skipped by
         // the renderer instead of falling back to a system font.
         let font_t = Instant::now();
-        let (font_system, named_family) = load_font_system_for(&options.font_family);
+        let (font_system, named_family, sidebar_named_family) = load_font_system_for_two(
+            &options.font_family,
+            &options
+                .sidebar_font_family
+                .clone()
+                .unwrap_or_else(|| options.font_family.clone()),
+        );
         let named_family = named_family.map(leak_family_name);
+        let sidebar_named_family = sidebar_named_family.map(leak_family_name);
         crate::timing::duration("font_load", font_t.elapsed());
         // Live session: restored only when no CLI file args were
         // given (a directory arg still sets the workspace below
@@ -1500,9 +1576,19 @@ impl App {
             swash: SwashCache::new(),
             syntax: SyntaxEngine::new(),
             atlas: Atlas::new(),
+            icon_rects: std::collections::HashMap::new(),
             theme,
             named_family,
             font_family: options.font_family.clone(),
+            sidebar_named_family,
+            sidebar_font_family: sidebar_named_family
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| {
+                    options
+                        .sidebar_font_family
+                        .clone()
+                        .unwrap_or_else(|| options.font_family.clone())
+                }),
             base_font_size: options.font_size,
             tab_size: options.tab_size,
             translate_tabs_to_spaces: options.translate_tabs_to_spaces,
@@ -1512,19 +1598,22 @@ impl App {
             word_wrap: false,
             fold_rects: Vec::new(),
             prefs_open: false,
-            prefs: crate::prefs::PrefsState::new(0, 0),
+            prefs: crate::prefs::PrefsState::new(0, 0, 0),
             prefs_theme_choices: Vec::new(),
             font_families: None,
             prefs_panel_rect: None,
             prefs_row_rects: Vec::new(),
             prefs_size_minus_rect: None,
             prefs_size_plus_rect: None,
+            prefs_sidebar_size_minus_rect: None,
+            prefs_sidebar_size_plus_rect: None,
             pending_ipc_paths: Vec::new(),
             terminal_cmd_status: None,
             tabs: Vec::new(),
             scale: 1.0,
             size_phys: (0, 0),
             char_width: 0.0,
+            sidebar_char_width: 0.0,
             modifiers: ModifiersState::empty(),
             mouse_pos: (0.0, 0.0),
             mouse_down: false,
@@ -1613,6 +1702,7 @@ impl App {
             theme_auto,
             theme_name: options.theme.clone(),
             font_size: options.font_size,
+            sidebar_font_size: options.sidebar_font_size.unwrap_or(options.font_size),
             data_dir: options.data_dir.clone(),
             child_window,
             keybindings,
@@ -1650,8 +1740,19 @@ impl App {
         Metrics::new(self.font_size * self.scale as f32, self.line_height())
     }
 
+    fn sidebar_metrics(&self) -> Metrics {
+        Metrics::new(
+            self.sidebar_font_size * self.scale as f32,
+            self.sidebar_line_height(),
+        )
+    }
+
     fn line_height(&self) -> f32 {
         self.font_size * LINE_HEIGHT_RATIO * self.scale as f32
+    }
+
+    fn sidebar_line_height(&self) -> f32 {
+        self.sidebar_font_size * LINE_HEIGHT_RATIO * self.scale as f32
     }
 
     fn padding(&self) -> f32 {
@@ -1668,15 +1769,26 @@ impl App {
             .color(Color::rgb(fg[0], fg[1], fg[2]))
     }
 
-    /// Measures the monospace advance by shaping a probe string;
-    /// falls back to a 0.6em estimate.
-    fn probe_char_width(&mut self) -> f32 {
-        let metrics = self.metrics();
+    /// Sidebar counterpart of [`Self::default_attrs`]: same
+    /// foreground, but the sidebar's own family.
+    fn sidebar_attrs(&self) -> Attrs<'static> {
+        let fg = self.theme.foreground;
+        Attrs::new()
+            .family(match self.sidebar_named_family {
+                Some(name) => Family::Name(name),
+                None => Family::Monospace,
+            })
+            .color(Color::rgb(fg[0], fg[1], fg[2]))
+    }
+
+    /// Measures a probable monospace advance for `attrs` at
+    /// `metrics` by shaping a probe string; falls back to a 0.6em
+    /// estimate.
+    fn measure_char_width(&mut self, attrs: &Attrs, metrics: Metrics) -> f32 {
         let mut buffer = Buffer::new_empty(metrics);
         buffer.set_wrap(Wrap::None);
         buffer.set_size(Some(1000.0), Some(metrics.line_height));
-        let attrs = self.default_attrs();
-        buffer.set_text("MMMMMMMMMM", &attrs, Shaping::Advanced, None);
+        buffer.set_text("MMMMMMMMMM", attrs, Shaping::Advanced, None);
         if let Some(run) = buffer.layout_runs().next() {
             let w = run.line_w / 10.0;
             if w > 0.0 {
@@ -1684,6 +1796,22 @@ impl App {
             }
         }
         metrics.font_size * 0.6
+    }
+
+    /// Re-probes the editor advance and, alongside it, the
+    /// sidebar advance (font-system or scale changes affect both
+    /// surfaces).
+    fn probe_char_width(&mut self) -> f32 {
+        let attrs = self.default_attrs();
+        let w = self.measure_char_width(&attrs, self.metrics());
+        self.sidebar_char_width = self.probe_sidebar_char_width();
+        w
+    }
+
+    /// Measures the sidebar advance at the sidebar font/size.
+    fn probe_sidebar_char_width(&mut self) -> f32 {
+        let attrs = self.sidebar_attrs();
+        self.measure_char_width(&attrs, self.sidebar_metrics())
     }
 
     /// The focused pane (its tab is the active tab).
@@ -5809,6 +5937,8 @@ impl App {
                 name,
                 self.font_size,
                 &self.font_family,
+                self.sidebar_font_size,
+                &self.sidebar_font_family,
                 self.tab_size,
                 self.translate_tabs_to_spaces,
                 self.show_whitespaces,
@@ -5837,6 +5967,8 @@ impl App {
             &self.theme_name,
             self.font_size,
             &self.font_family,
+            self.sidebar_font_size,
+            &self.sidebar_font_family,
             self.tab_size,
             self.translate_tabs_to_spaces,
             self.show_whitespaces,
@@ -5856,11 +5988,49 @@ impl App {
         if family == self.font_family && self.named_family.is_some() {
             return;
         }
-        let (font_system, named) = load_font_system_for(&family);
+        let sidebar_requested = self.sidebar_font_family.clone();
+        let (font_system, named, named_sidebar) =
+            load_font_system_for_two(&family, &sidebar_requested);
         self.font_system = font_system;
         self.named_family = named.map(leak_family_name);
+        self.sidebar_named_family = named_sidebar.map(leak_family_name);
         self.font_family = self.named_family.map(|n| n.to_string()).unwrap_or(family);
+        self.sidebar_font_family = self
+            .sidebar_named_family
+            .map(|n| n.to_string())
+            .unwrap_or(sidebar_requested);
         self.atlas.reset();
+        self.icon_rects.clear();
+        self.char_width = self.probe_char_width();
+        self.needs_redraw = true;
+    }
+
+    /// Sidebar counterpart of [`Self::set_font_family`]: reloads
+    /// the shared font system with the new sidebar family (the
+    /// editor family is re-resolved against the same database),
+    /// resets the glyph atlas, and re-probes both advances. An
+    /// unknown family falls back to Menlo.
+    fn set_sidebar_font_family(&mut self, family: &str) {
+        let family = crate::sanitize_font_family(family);
+        if family == self.sidebar_font_family && self.sidebar_named_family.is_some() {
+            return;
+        }
+        let editor_requested = self.font_family.clone();
+        let (font_system, named, named_sidebar) =
+            load_font_system_for_two(&editor_requested, &family);
+        self.font_system = font_system;
+        self.named_family = named.map(leak_family_name);
+        self.sidebar_named_family = named_sidebar.map(leak_family_name);
+        self.font_family = self
+            .named_family
+            .map(|n| n.to_string())
+            .unwrap_or(editor_requested);
+        self.sidebar_font_family = self
+            .sidebar_named_family
+            .map(|n| n.to_string())
+            .unwrap_or(family);
+        self.atlas.reset();
+        self.icon_rects.clear();
         self.char_width = self.probe_char_width();
         self.needs_redraw = true;
     }
@@ -5874,6 +6044,19 @@ impl App {
         }
         self.font_size = size;
         self.char_width = self.probe_char_width();
+        self.needs_redraw = true;
+    }
+
+    /// Sidebar counterpart of [`Self::set_font_size`]: sets the
+    /// sidebar tree's own size and re-probes its advance. The
+    /// editor size/advance are untouched.
+    fn set_sidebar_font_size(&mut self, size: f32) {
+        let size = size.clamp(crate::prefs::MIN_FONT_SIZE, crate::prefs::MAX_FONT_SIZE);
+        if (size - self.sidebar_font_size).abs() < f32::EPSILON {
+            return;
+        }
+        self.sidebar_font_size = size;
+        self.sidebar_char_width = self.probe_sidebar_char_width();
         self.needs_redraw = true;
     }
 
@@ -5898,6 +6081,13 @@ impl App {
         {
             families.insert(0, self.font_family.clone());
         }
+        if let Some(families) = &mut self.font_families
+            && !families
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&self.sidebar_font_family))
+        {
+            families.insert(0, self.sidebar_font_family.clone());
+        }
         let font_index = self
             .font_families
             .as_ref()
@@ -5907,7 +6097,16 @@ impl App {
                     .position(|f| f.eq_ignore_ascii_case(&self.font_family))
             })
             .unwrap_or(0);
-        self.prefs = crate::prefs::PrefsState::new(theme_index, font_index);
+        let sidebar_font_index = self
+            .font_families
+            .as_ref()
+            .and_then(|families| {
+                families
+                    .iter()
+                    .position(|f| f.eq_ignore_ascii_case(&self.sidebar_font_family))
+            })
+            .unwrap_or(0);
+        self.prefs = crate::prefs::PrefsState::new(theme_index, font_index, sidebar_font_index);
         // The Terminal row shows whether the command is already
         // installed (recomputed each open; cheap metadata checks).
         self.terminal_cmd_status = std::env::var_os("HOME")
@@ -5988,6 +6187,17 @@ impl App {
             }
             PrefRow::FontSize => {
                 self.set_font_size(crate::prefs::zoom_step(self.font_size, delta));
+            }
+            PrefRow::SidebarFontFamily => {
+                let families = self.font_families.clone().unwrap_or_default();
+                self.prefs
+                    .cycle_focused(delta, self.prefs_theme_choices.len(), families.len());
+                if let Some(family) = families.get(self.prefs.sidebar_font_index).cloned() {
+                    self.set_sidebar_font_family(&family);
+                }
+            }
+            PrefRow::SidebarFontSize => {
+                self.set_sidebar_font_size(crate::prefs::zoom_step(self.sidebar_font_size, delta));
             }
             PrefRow::TabSize => {
                 let next = (self.tab_size as i32 + delta)
@@ -6075,11 +6285,22 @@ impl App {
                 }
             }
             KeyKind::Character('+') | KeyKind::Character('=') => {
-                self.set_font_size(crate::prefs::zoom_step(self.font_size, 1));
+                // `+`/`-` zoom the focused size row's surface:
+                // the sidebar size row zooms the sidebar, every
+                // other row zooms the editor.
+                if self.prefs.row == crate::prefs::PrefRow::SidebarFontSize {
+                    self.set_sidebar_font_size(crate::prefs::zoom_step(self.sidebar_font_size, 1));
+                } else {
+                    self.set_font_size(crate::prefs::zoom_step(self.font_size, 1));
+                }
                 self.persist_all_settings();
             }
             KeyKind::Character('-') | KeyKind::Character('_') => {
-                self.set_font_size(crate::prefs::zoom_step(self.font_size, -1));
+                if self.prefs.row == crate::prefs::PrefRow::SidebarFontSize {
+                    self.set_sidebar_font_size(crate::prefs::zoom_step(self.sidebar_font_size, -1));
+                } else {
+                    self.set_font_size(crate::prefs::zoom_step(self.font_size, -1));
+                }
                 self.persist_all_settings();
             }
             _ => {}
@@ -6104,6 +6325,16 @@ impl App {
         }
         if self.prefs_size_plus_rect.is_some_and(inside) {
             self.set_font_size(crate::prefs::zoom_step(self.font_size, 1));
+            self.persist_all_settings();
+            return;
+        }
+        if self.prefs_sidebar_size_minus_rect.is_some_and(inside) {
+            self.set_sidebar_font_size(crate::prefs::zoom_step(self.sidebar_font_size, -1));
+            self.persist_all_settings();
+            return;
+        }
+        if self.prefs_sidebar_size_plus_rect.is_some_and(inside) {
+            self.set_sidebar_font_size(crate::prefs::zoom_step(self.sidebar_font_size, 1));
             self.persist_all_settings();
             return;
         }
@@ -6349,6 +6580,8 @@ impl App {
         self.prefs_row_rects.clear();
         self.prefs_size_minus_rect = None;
         self.prefs_size_plus_rect = None;
+        self.prefs_sidebar_size_minus_rect = None;
+        self.prefs_sidebar_size_plus_rect = None;
         if !self.prefs_open {
             self.prefs_panel_rect = None;
             return;
@@ -6373,7 +6606,9 @@ impl App {
             .get(self.prefs.theme_index)
             .map_or_else(String::new, |(_, label)| label.clone());
         let font_value = self.font_family.clone();
+        let sidebar_font_value = self.sidebar_font_family.clone();
         let size_value = format!("{} pt", self.font_size.round() as i32);
+        let sidebar_size_value = format!("{} pt", self.sidebar_font_size.round() as i32);
         let tab_value = format!("{}", self.tab_size);
         let indent_value = if self.translate_tabs_to_spaces {
             "Spaces".to_string()
@@ -6440,7 +6675,15 @@ impl App {
                 line_h,
                 None,
             );
-            if *row == crate::prefs::PrefRow::FontSize {
+            if *row == crate::prefs::PrefRow::FontSize
+                || *row == crate::prefs::PrefRow::SidebarFontSize
+            {
+                let is_sidebar_size = *row == crate::prefs::PrefRow::SidebarFontSize;
+                let current_size_value = if is_sidebar_size {
+                    &sidebar_size_value
+                } else {
+                    &size_value
+                };
                 let minus_x = value_x;
                 let after_minus = bar_segment(
                     &mut self.font_system,
@@ -6461,14 +6704,19 @@ impl App {
                     line_h,
                     scale,
                 );
-                self.prefs_size_minus_rect = Some((minus_x, ry, after_minus - minus_x, line_h));
+                if is_sidebar_size {
+                    self.prefs_sidebar_size_minus_rect =
+                        Some((minus_x, ry, after_minus - minus_x, line_h));
+                } else {
+                    self.prefs_size_minus_rect = Some((minus_x, ry, after_minus - minus_x, line_h));
+                }
                 draw_segments(
                     &mut self.font_system,
                     &mut self.swash,
                     line_buffer,
                     &mut self.atlas,
                     quads,
-                    &[(size_value.clone(), fg)],
+                    &[(current_size_value.clone(), fg)],
                     &default_attrs,
                     after_minus + cw,
                     ry,
@@ -6476,7 +6724,7 @@ impl App {
                     line_h,
                     None,
                 );
-                let plus_x = after_minus + cw + size_value.chars().count() as f32 * cw + cw;
+                let plus_x = after_minus + cw + current_size_value.chars().count() as f32 * cw + cw;
                 let after_plus = bar_segment(
                     &mut self.font_system,
                     &mut self.swash,
@@ -6496,7 +6744,12 @@ impl App {
                     line_h,
                     scale,
                 );
-                self.prefs_size_plus_rect = Some((plus_x, ry, after_plus - plus_x, line_h));
+                if is_sidebar_size {
+                    self.prefs_sidebar_size_plus_rect =
+                        Some((plus_x, ry, after_plus - plus_x, line_h));
+                } else {
+                    self.prefs_size_plus_rect = Some((plus_x, ry, after_plus - plus_x, line_h));
+                }
             } else if *row == crate::prefs::PrefRow::TerminalCommand {
                 // Action row: plain status text (no `< cycle >`
                 // chrome); Enter/click installs the command.
@@ -6520,10 +6773,12 @@ impl App {
                     match *row {
                         crate::prefs::PrefRow::Theme => theme_value.as_str(),
                         crate::prefs::PrefRow::FontFamily => font_value.as_str(),
+                        crate::prefs::PrefRow::SidebarFontFamily => sidebar_font_value.as_str(),
                         crate::prefs::PrefRow::TabSize => tab_value.as_str(),
                         crate::prefs::PrefRow::Indentation => indent_value.as_str(),
                         crate::prefs::PrefRow::Whitespace => ws_value,
                         crate::prefs::PrefRow::FontSize => size_value.as_str(),
+                        crate::prefs::PrefRow::SidebarFontSize => sidebar_size_value.as_str(),
                         crate::prefs::PrefRow::TerminalCommand => terminal_value.as_str(),
                     }
                 );
@@ -8480,22 +8735,33 @@ impl App {
     /// directories as accent headers indented by depth, files
     /// clickable (the active file highlighted). Registers row
     /// hitboxes for the next mouse event.
-    fn draw_sidebar(&mut self, quads: &mut Quads, line_buffer: &mut Buffer) {
+    fn draw_sidebar(&mut self, quads: &mut Quads, _line_buffer: &mut Buffer) {
         self.sidebar_rects.clear();
         let Some((sx, sy, sw, sh)) = self.sidebar_rect else {
             return;
         };
         let theme = self.theme;
-        let line_h = self.line_height();
+        // The tree uses its own font metrics throughout: row
+        // height, advances, and shaped glyph sizes all follow the
+        // sidebar font settings, not the editor's.
+        let line_h = self.sidebar_line_height();
         let pad = self.padding();
-        let cw = self.char_width.max(1.0);
+        let cw = if self.sidebar_char_width > 0.0 {
+            self.sidebar_char_width
+        } else {
+            self.char_width.max(1.0)
+        };
         quads.rect(sx, sy, sw, sh, theme.rgba(theme.sidebar_background));
         // Divider line on the right edge (the drag target).
         let mut sep = theme.rgba(theme.foreground);
         sep[3] = 0.25;
         let bw = (1.0 * self.scale as f32).max(1.0);
         quads.rect(sx + sw - bw, sy, bw, sh, sep);
-        let default_attrs = self.default_attrs();
+        let default_attrs = self.sidebar_attrs();
+        // Shaping buffer at the sidebar metrics (the frame's
+        // shared buffer carries the editor metrics).
+        let mut sidebar_buffer = Buffer::new_empty(self.sidebar_metrics());
+        sidebar_buffer.set_wrap(Wrap::None);
         let fg = Color::rgb(
             theme.foreground[0],
             theme.foreground[1],
@@ -8511,7 +8777,7 @@ impl App {
             draw_segments(
                 &mut self.font_system,
                 &mut self.swash,
-                line_buffer,
+                &mut sidebar_buffer,
                 &mut self.atlas,
                 quads,
                 &[(NO_FOLDER_TEXT.to_string(), dim)],
@@ -8528,7 +8794,7 @@ impl App {
             draw_segments(
                 &mut self.font_system,
                 &mut self.swash,
-                line_buffer,
+                &mut sidebar_buffer,
                 &mut self.atlas,
                 quads,
                 &[("No files".to_string(), dim)],
@@ -8581,10 +8847,26 @@ impl App {
             } else {
                 "  "
             };
-            let label = if entry.is_dir {
-                format!("{chevron}{}/", entry.name)
+            // Material icon artwork between the chevron and the
+            // name (see `crate::fileicons`): files by type,
+            // folders by name, light variants on light themes.
+            let bg = theme.background;
+            let light_theme =
+                (0.299 * bg[0] as f32 + 0.587 * bg[1] as f32 + 0.114 * bg[2] as f32) > 127.0;
+            let icon_stem = if entry.is_dir {
+                crate::fileicons::folder_icon_stem(&entry.name, light_theme)
             } else {
-                format!("{chevron}{}", entry.name)
+                crate::fileicons::file_icon_stem(&entry.path, light_theme)
+            };
+            let icon_px = (18.0 * self.scale as f32).min(line_h * 0.86).max(1.0);
+            let chip_y = y + (line_h - icon_px) / 2.0;
+            let icon_x = sx + indent + cw * 2.0;
+            let icon_w = icon_px;
+            let name_x = icon_x + icon_w + cw * 0.8;
+            let name = if entry.is_dir {
+                format!("{}/", entry.name)
+            } else {
+                entry.name.clone()
             };
             // Git marker (files only): right-aligned status letter.
             let git_status = if entry.is_dir {
@@ -8593,20 +8875,49 @@ impl App {
                 self.git_status_for(&entry.path)
             };
             let reserve = if git_status.is_some() { cw * 2.0 } else { 0.0 };
-            let max_chars = ((sw - indent - pad * 0.5 - reserve) / cw).floor().max(1.0) as usize;
-            let truncated: String = label.chars().take(max_chars).collect();
+            let max_chars = ((sw - (name_x - sx) - pad * 0.5 - reserve) / cw)
+                .floor()
+                .max(1.0) as usize;
+            let truncated: String = name.chars().take(max_chars).collect();
             let color = if entry.is_dir { accent } else { fg };
             draw_segments(
                 &mut self.font_system,
                 &mut self.swash,
-                line_buffer,
+                &mut sidebar_buffer,
+                &mut self.atlas,
+                quads,
+                &[(chevron.to_string(), color)],
+                &default_attrs,
+                sx + indent,
+                y,
+                cw * 2.0,
+                line_h,
+                None,
+            );
+            if let Some((uv_min, uv_max)) =
+                icon_uv_rect(&mut self.atlas, &mut self.icon_rects, &icon_stem)
+            {
+                quads.textured(
+                    icon_x,
+                    chip_y,
+                    icon_px,
+                    icon_px,
+                    uv_min,
+                    uv_max,
+                    [1.0, 1.0, 1.0, 1.0],
+                );
+            }
+            draw_segments(
+                &mut self.font_system,
+                &mut self.swash,
+                &mut sidebar_buffer,
                 &mut self.atlas,
                 quads,
                 &[(truncated, color)],
                 &default_attrs,
-                sx + indent,
+                name_x,
                 y,
-                sw - indent,
+                sw - (name_x - sx),
                 line_h,
                 None,
             );
@@ -8615,7 +8926,7 @@ impl App {
                 draw_segments(
                     &mut self.font_system,
                     &mut self.swash,
-                    line_buffer,
+                    &mut sidebar_buffer,
                     &mut self.atlas,
                     quads,
                     &[(st.letter().to_string(), Color::rgb(rgb[0], rgb[1], rgb[2]))],
@@ -8639,6 +8950,7 @@ impl App {
         // references entries). Ordinary frames reuse all glyphs.
         if self.atlas.take_needs_reset() {
             self.atlas.reset();
+            self.icon_rects.clear();
         }
         let mut quads = Quads::new();
         let theme = self.theme;
@@ -8671,8 +8983,11 @@ impl App {
         // closed this is exactly the Phase 1 layout.
         let sidebar_w = self.sidebar_width_phys();
         let sidebar_count = self.sidebar.visible_count(&self.sidebar_entries);
-        self.sidebar
-            .clamp_scroll(text_height, line_h, sidebar_count.max(1));
+        self.sidebar.clamp_scroll(
+            text_height,
+            self.sidebar_line_height(),
+            sidebar_count.max(1),
+        );
         self.sidebar_rect = if sidebar_w > 0.0 {
             Some((0.0, text_top, sidebar_w, text_height))
         } else {
@@ -8726,7 +9041,24 @@ impl App {
                 let close = if self.tabs.len() > 1 { " ×" } else { "" };
                 let label = format!("{}{}{}", dirty, t.title(), close);
                 let label_w = label.chars().count() as f32 * self.char_width;
-                let tab_w = label_w + pad * 1.6;
+                // Material file icon before the title (pathed
+                // tabs only; untitled buffers keep the plain label).
+                let tab_bg_rgb = theme.background;
+                let light_theme = (0.299 * tab_bg_rgb[0] as f32
+                    + 0.587 * tab_bg_rgb[1] as f32
+                    + 0.114 * tab_bg_rgb[2] as f32)
+                    > 127.0;
+                let icon_stem = t
+                    .path
+                    .as_deref()
+                    .map(|p| crate::fileicons::file_icon_stem(p, light_theme));
+                let icon_px = (18.0 * self.scale as f32).min(line_h * 0.72).max(1.0);
+                let icon_extra = if icon_stem.is_some() {
+                    icon_px + self.char_width.max(1.0) * 0.7
+                } else {
+                    0.0
+                };
+                let tab_w = label_w + pad * 1.6 + icon_extra;
                 let bg = if i == self.active_idx() {
                     theme.active_tab_background
                 } else {
@@ -8753,6 +9085,25 @@ impl App {
                 if t.preview {
                     tab_attrs.style = Style::Italic;
                 }
+                let mut label_x = x + pad * 0.8;
+                if let Some(stem) = &icon_stem {
+                    let chip_y = 2.0 * self.scale as f32
+                        + ((tab_h - 4.0 * self.scale as f32) - icon_px) / 2.0;
+                    if let Some((uv_min, uv_max)) =
+                        icon_uv_rect(&mut self.atlas, &mut self.icon_rects, stem)
+                    {
+                        quads.textured(
+                            label_x,
+                            chip_y,
+                            icon_px,
+                            icon_px,
+                            uv_min,
+                            uv_max,
+                            [1.0, 1.0, 1.0, 1.0],
+                        );
+                    }
+                    label_x += icon_px + self.char_width.max(1.0) * 0.7;
+                }
                 draw_segments(
                     &mut self.font_system,
                     &mut self.swash,
@@ -8761,7 +9112,7 @@ impl App {
                     &mut quads,
                     &[(label, color)],
                     &tab_attrs,
-                    x + pad * 0.8,
+                    label_x,
                     tab_y,
                     tab_w,
                     line_h,
@@ -11949,7 +12300,8 @@ impl ApplicationHandler<AppUserEvent> for App {
                 if over_sidebar {
                     let area_h = self.sidebar_rect.map_or(self.text_height, |r| r.3);
                     let count = self.sidebar.visible_count(&self.sidebar_entries).max(1);
-                    self.sidebar.scroll_by(-dy_px, area_h, line_h, count);
+                    self.sidebar
+                        .scroll_by(-dy_px, area_h, self.sidebar_line_height(), count);
                 } else {
                     // Scroll the pane under the pointer; outside
                     // every pane rect, the focused pane.
@@ -12167,6 +12519,43 @@ mod tests {
         app.dispatch_menu_event("menu.paste");
         assert_eq!(app.active_tab().editor.text(), format!("buffer{expected}"));
         assert_eq!(app.find_bar.find_input().text(), "");
+    }
+
+    #[test]
+    fn sidebar_font_is_independent_of_editor_font() {
+        let options = crate::UiOptions {
+            font_size: 20.0,
+            font_family: "Menlo".to_string(),
+            sidebar_font_size: Some(9.0),
+            sidebar_font_family: Some("Menlo".to_string()),
+            ..Default::default()
+        };
+        let mut app = App::new(vec![], options);
+        assert_eq!(app.font_size, 20.0);
+        assert_eq!(app.sidebar_font_size, 9.0);
+        assert!(app.sidebar_line_height() < app.line_height());
+
+        app.set_sidebar_font_size(30.0);
+        assert_eq!(app.font_size, 20.0, "editor size untouched");
+        assert_eq!(app.sidebar_font_size, 30.0);
+        assert!(app.sidebar_char_width > 0.0, "sidebar advance re-probed");
+
+        app.set_font_size(12.0);
+        assert_eq!(app.sidebar_font_size, 30.0, "sidebar size untouched");
+        assert!(app.char_width > 0.0, "editor advance re-probed");
+    }
+
+    #[test]
+    fn material_icon_packs_into_atlas_and_caches() {
+        let mut app = App::new(vec![], crate::UiOptions::default());
+        let (uv_min, uv_max) =
+            icon_uv_rect(&mut app.atlas, &mut app.icon_rects, "rust").expect("rust icon packs");
+        assert!(uv_min[0] < uv_max[0] && uv_min[1] < uv_max[1]);
+        assert!(uv_max[0] <= 1.0 && uv_max[1] <= 1.0);
+        assert!(app.atlas.dirty_rect().is_some(), "packed texels upload");
+        let again = icon_uv_rect(&mut app.atlas, &mut app.icon_rects, "rust").expect("cached");
+        assert_eq!((uv_min, uv_max), again, "second call hits the cache");
+        assert_eq!(app.icon_rects.len(), 1);
     }
 
     #[test]

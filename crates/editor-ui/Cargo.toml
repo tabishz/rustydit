@@ -43,3 +43,4 @@ muda = "0.22"
 pyo3 = { version = "0.30.1", optional = true }
 rfd = "0.18.0"
 plist = "1.11.0"
+resvg = "0.51.0"

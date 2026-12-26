@@ -126,6 +126,8 @@ fn main() -> ExitCode {
         theme: settings.theme.clone(),
         font_size: settings.font_size,
         font_family: settings.font_family.clone(),
+        sidebar_font_size: settings.sidebar_font_size,
+        sidebar_font_family: settings.sidebar_font_family.clone(),
         tab_size: settings.tab_size,
         translate_tabs_to_spaces: settings.translate_tabs_to_spaces,
         detect_indentation: settings.detect_indentation,

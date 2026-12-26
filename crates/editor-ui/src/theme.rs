@@ -854,11 +854,14 @@ pub fn settings_json_with_theme(existing: Option<&str>, theme_name: &str) -> Str
 /// or missing input starts from an empty object. A non-finite or
 /// out-of-range `font_size` is clamped into the accepted range
 /// (6..=72 points) so a corrupt value cannot poison startup.
+#[allow(clippy::too_many_arguments)]
 pub fn settings_json_with_prefs(
     existing: Option<&str>,
     theme_name: &str,
     font_size: f32,
     font_family: &str,
+    sidebar_font_size: f32,
+    sidebar_font_family: &str,
     tab_size: u32,
     translate_tabs_to_spaces: bool,
     show_whitespaces: bool,
@@ -868,18 +871,31 @@ pub fn settings_json_with_prefs(
         "theme".to_string(),
         serde_json::Value::String(theme_name.to_string()),
     );
-    let size = if font_size.is_finite() {
+    let size_f32 = if font_size.is_finite() {
         font_size.clamp(6.0, 72.0)
     } else {
         14.0
     };
-    let size = serde_json::Number::from_f64(size as f64)
+    let size = serde_json::Number::from_f64(size_f32 as f64)
         .map(serde_json::Value::Number)
         .unwrap_or_else(|| serde_json::Value::from(14));
     object.insert("font_size".to_string(), size);
     object.insert(
         "font_family".to_string(),
         serde_json::Value::String(font_family.to_string()),
+    );
+    let sidebar_size_f32 = if sidebar_font_size.is_finite() {
+        sidebar_font_size.clamp(6.0, 72.0)
+    } else {
+        size_f32
+    };
+    let sidebar_size = serde_json::Number::from_f64(sidebar_size_f32 as f64)
+        .map(serde_json::Value::Number)
+        .unwrap_or_else(|| serde_json::Value::from(14));
+    object.insert("sidebar_font_size".to_string(), sidebar_size);
+    object.insert(
+        "sidebar_font_family".to_string(),
+        serde_json::Value::String(sidebar_font_family.to_string()),
     );
     object.insert(
         "tab_size".to_string(),
@@ -909,6 +925,8 @@ pub fn persist_settings(
     theme_name: &str,
     font_size: f32,
     font_family: &str,
+    sidebar_font_size: f32,
+    sidebar_font_family: &str,
     tab_size: u32,
     translate_tabs_to_spaces: bool,
     show_whitespaces: bool,
@@ -922,6 +940,8 @@ pub fn persist_settings(
         theme_name,
         font_size,
         font_family,
+        sidebar_font_size,
+        sidebar_font_family,
         tab_size,
         translate_tabs_to_spaces,
         show_whitespaces,

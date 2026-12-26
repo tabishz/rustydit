@@ -31,6 +31,7 @@ pub mod column;
 pub mod commands;
 pub mod completion;
 pub mod encoding;
+pub mod fileicons;
 pub mod findfiles;
 pub mod gitstatus;
 pub mod goto;
@@ -39,6 +40,7 @@ pub mod ipc;
 pub mod jsonfmt;
 pub mod keybindings;
 pub mod macros;
+pub mod material_icons;
 pub mod overlay;
 pub mod panels;
 pub mod prefs;
@@ -138,6 +140,12 @@ pub struct UiOptions {
     /// Editor font family name (e.g. `"Menlo"`, `"SF Mono"`); falls
     /// back to the platform monospace font when unavailable.
     pub font_family: String,
+    /// Sidebar tree font size in points; `None` (or invalid) means
+    /// "follow the editor font size". Independent once set.
+    pub sidebar_font_size: Option<f32>,
+    /// Sidebar tree font family; `None` (or blank/invalid) means
+    /// "follow the editor font family". Independent once set.
+    pub sidebar_font_family: Option<String>,
     /// Global indent width in columns (1..=16; see
     /// [`SyntaxIndentSetting`] for per-language overrides).
     pub tab_size: u32,
@@ -174,6 +182,8 @@ impl Default for UiOptions {
             theme: crate::theme::DEFAULT_THEME_NAME.to_string(),
             font_size: DEFAULT_FONT_SIZE,
             font_family: DEFAULT_FONT_FAMILY.to_string(),
+            sidebar_font_size: None,
+            sidebar_font_family: None,
             tab_size: DEFAULT_TAB_SIZE,
             translate_tabs_to_spaces: true,
             detect_indentation: true,
@@ -191,20 +201,37 @@ impl UiOptions {
     /// `editor-app::Settings::sanitized`).
     pub fn sanitized(&self) -> Self {
         let theme = self.theme.trim();
+        let font_size = if self.font_size.is_finite()
+            && (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&self.font_size)
+        {
+            self.font_size
+        } else {
+            DEFAULT_FONT_SIZE
+        };
+        let font_family = sanitize_font_family(&self.font_family);
+        // Sidebar font: an absent/invalid override follows the
+        // (sanitized) editor font, so sidebar text always has
+        // usable settings even before the user customizes it.
+        let sidebar_font_size = match self.sidebar_font_size {
+            Some(size) if size.is_finite() && (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&size) => {
+                size
+            }
+            _ => font_size,
+        };
+        let sidebar_font_family = match &self.sidebar_font_family {
+            Some(family) if !family.trim().is_empty() => sanitize_font_family(family),
+            _ => font_family.clone(),
+        };
         UiOptions {
             theme: if theme.is_empty() {
                 crate::theme::DEFAULT_THEME_NAME.to_string()
             } else {
                 theme.to_string()
             },
-            font_size: if self.font_size.is_finite()
-                && (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&self.font_size)
-            {
-                self.font_size
-            } else {
-                DEFAULT_FONT_SIZE
-            },
-            font_family: sanitize_font_family(&self.font_family),
+            font_size,
+            font_family,
+            sidebar_font_size: Some(sidebar_font_size),
+            sidebar_font_family: Some(sidebar_font_family),
             tab_size: if (MIN_TAB_SIZE..=MAX_TAB_SIZE).contains(&self.tab_size) {
                 self.tab_size
             } else {
@@ -293,6 +320,8 @@ mod tests {
             theme: "  ".to_string(),
             font_size: f32::NAN,
             font_family: "  ".to_string(),
+            sidebar_font_size: Some(f32::INFINITY),
+            sidebar_font_family: Some("  ".to_string()),
             tab_size: 0,
             translate_tabs_to_spaces: false,
             detect_indentation: false,
@@ -317,6 +346,16 @@ mod tests {
         assert_eq!(bad.theme, "dracula");
         assert_eq!(bad.font_size, DEFAULT_FONT_SIZE);
         assert_eq!(bad.font_family, DEFAULT_FONT_FAMILY);
+        assert_eq!(
+            bad.sidebar_font_size,
+            Some(DEFAULT_FONT_SIZE),
+            "invalid sidebar size follows the sanitized editor size"
+        );
+        assert_eq!(
+            bad.sidebar_font_family.as_deref(),
+            Some(DEFAULT_FONT_FAMILY),
+            "blank sidebar family follows the sanitized editor family"
+        );
         assert_eq!(bad.tab_size, DEFAULT_TAB_SIZE);
         assert_eq!(bad.syntax_indent.len(), 1, "blank language dropped");
         assert_eq!(bad.syntax_indent[0].language, "python");
@@ -326,6 +365,8 @@ mod tests {
             theme: "auto".to_string(),
             font_size: 20.0,
             font_family: "SF Mono".to_string(),
+            sidebar_font_size: Some(9.0),
+            sidebar_font_family: Some("Menlo".to_string()),
             tab_size: 2,
             translate_tabs_to_spaces: false,
             detect_indentation: true,
@@ -343,6 +384,16 @@ mod tests {
         assert!(!ok.translate_tabs_to_spaces);
         assert_eq!(ok.theme, "auto");
         assert_eq!(ok.font_size, 20.0);
+        assert_eq!(
+            ok.sidebar_font_size,
+            Some(9.0),
+            "independent sidebar size kept"
+        );
+        assert_eq!(
+            ok.sidebar_font_family.as_deref(),
+            Some("Menlo"),
+            "independent sidebar family kept"
+        );
         assert!(ok.theme_is_auto());
         assert!(ok.child_window, "sanitized keeps the child-window flag");
     }

@@ -40,6 +40,14 @@ pub struct Settings {
     /// Editor font family (e.g. `"Menlo"`, `"SF Mono"`).
     #[serde(default = "default_font_family")]
     pub font_family: String,
+    /// Sidebar tree font size in points; `None` in JSON follows
+    /// the editor font size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_font_size: Option<f32>,
+    /// Sidebar tree font family; `None` in JSON follows the
+    /// editor font family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_font_family: Option<String>,
     /// Global indent width in columns (1..=16).
     pub tab_size: u32,
     /// Global Tab behaviour: insert spaces (true) or a tab
@@ -76,6 +84,8 @@ impl Default for Settings {
             theme: DEFAULT_THEME.to_owned(),
             font_size: DEFAULT_FONT_SIZE,
             font_family: DEFAULT_FONT_FAMILY.to_owned(),
+            sidebar_font_size: None,
+            sidebar_font_family: None,
             tab_size: DEFAULT_TAB_SIZE,
             translate_tabs_to_spaces: true,
             detect_indentation: true,
@@ -124,20 +134,35 @@ impl Settings {
     /// construct settings programmatically get the same guarantees.
     pub fn sanitized(&self) -> Self {
         let theme = self.theme.trim();
+        let font_size = if self.font_size.is_finite()
+            && (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&self.font_size)
+        {
+            self.font_size
+        } else {
+            DEFAULT_FONT_SIZE
+        };
+        let font_family = sanitize_font_family(&self.font_family);
+        // Sidebar overrides: absent/invalid follows the editor font.
+        let sidebar_font_size = match self.sidebar_font_size {
+            Some(size) if size.is_finite() && (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&size) => {
+                Some(size)
+            }
+            _ => None,
+        };
+        let sidebar_font_family = match &self.sidebar_font_family {
+            Some(family) if !family.trim().is_empty() => Some(sanitize_font_family(family)),
+            _ => None,
+        };
         Settings {
             theme: if theme.is_empty() {
                 DEFAULT_THEME.to_owned()
             } else {
                 theme.to_owned()
             },
-            font_size: if self.font_size.is_finite()
-                && (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&self.font_size)
-            {
-                self.font_size
-            } else {
-                DEFAULT_FONT_SIZE
-            },
-            font_family: sanitize_font_family(&self.font_family),
+            font_size,
+            font_family,
+            sidebar_font_size,
+            sidebar_font_family,
             tab_size: if (MIN_TAB_SIZE..=MAX_TAB_SIZE).contains(&self.tab_size) {
                 self.tab_size
             } else {
@@ -190,6 +215,8 @@ mod tests {
             theme: "light".to_owned(),
             font_size: 18.0,
             font_family: "SF Mono".to_owned(),
+            sidebar_font_size: Some(11.0),
+            sidebar_font_family: Some("Menlo".to_owned()),
             tab_size: 4,
             translate_tabs_to_spaces: true,
             detect_indentation: true,
@@ -224,19 +251,33 @@ mod tests {
                 theme: format!("  {name}  "),
                 font_size: 12.0,
                 font_family: "  Menlo  ".to_string(),
+                sidebar_font_size: Some(500.0),
+                sidebar_font_family: Some("  SF Mono  ".to_string()),
                 tab_size: 4,
                 translate_tabs_to_spaces: true,
                 detect_indentation: true,
                 syntax_settings: Vec::new(),
                 show_whitespaces: false,
             };
-            assert_eq!(settings.sanitized().theme, name);
+            let sanitized = settings.sanitized();
+            assert_eq!(sanitized.theme, name);
+            assert_eq!(
+                sanitized.sidebar_font_size, None,
+                "out-of-range sidebar size falls back to following the editor"
+            );
+            assert_eq!(
+                sanitized.sidebar_font_family.as_deref(),
+                Some("SF Mono"),
+                "sidebar family is trimmed and kept independent"
+            );
         }
         // Blank still falls back to the default (dracula).
         let blank = Settings {
             theme: "   ".to_string(),
             font_size: 12.0,
             font_family: "   ".to_string(),
+            sidebar_font_size: Some(f32::NAN),
+            sidebar_font_family: Some("   ".to_string()),
             tab_size: 0,
             translate_tabs_to_spaces: false,
             detect_indentation: false,
@@ -245,6 +286,8 @@ mod tests {
         };
         assert_eq!(blank.sanitized().font_family, DEFAULT_FONT_FAMILY);
         assert_eq!(blank.sanitized().theme, DEFAULT_THEME);
+        assert_eq!(blank.sanitized().sidebar_font_size, None);
+        assert_eq!(blank.sanitized().sidebar_font_family, None);
     }
 
     #[test]
