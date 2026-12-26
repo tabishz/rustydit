@@ -837,6 +837,11 @@ fn draw_segments(
         .map(|(text, color)| (text.as_str(), default_attrs.clone().color(*color)))
         .collect();
     line_buffer.set_rich_text(spans, default_attrs, Shaping::Advanced, None);
+    // cosmic-text 0.19: layout_runs() only returns already-shaped
+    // lines; without this the glyph bounds/widths below are empty
+    // (rendering still worked because render() shapes internally,
+    // but hit-testing silently collapsed to end-of-line).
+    line_buffer.shape_until_scroll(font_system, false);
     let mut laid_width = 0.0f32;
     if let Some(bounds) = collect {
         for run in line_buffer.layout_runs() {
@@ -894,6 +899,7 @@ fn icon_uv_rect(
 /// highlight rects can be queued before the glyphs that sit on them.
 #[allow(clippy::too_many_arguments)]
 fn shape_segments(
+    font_system: &mut FontSystem,
     line_buffer: &mut Buffer,
     segments: &[(String, Color)],
     default_attrs: &Attrs,
@@ -907,6 +913,9 @@ fn shape_segments(
         .map(|(text, color)| (text.as_str(), default_attrs.clone().color(*color)))
         .collect();
     line_buffer.set_rich_text(spans, default_attrs, Shaping::Advanced, None);
+    // Shape before layout_runs (see draw_segments): 0.19 returns
+    // only already-shaped lines.
+    line_buffer.shape_until_scroll(font_system, false);
     let mut laid_width = 0.0f32;
     bounds.clear();
     for run in line_buffer.layout_runs() {
@@ -1789,6 +1798,9 @@ impl App {
         buffer.set_wrap(Wrap::None);
         buffer.set_size(Some(1000.0), Some(metrics.line_height));
         buffer.set_text("MMMMMMMMMM", attrs, Shaping::Advanced, None);
+        // Shape first (0.19 layout_runs returns only shaped lines);
+        // without this the probe silently used the 0.6em fallback.
+        buffer.shape_until_scroll(&mut self.font_system, false);
         if let Some(run) = buffer.layout_runs().next() {
             let w = run.line_w / 10.0;
             if w > 0.0 {
@@ -8292,6 +8304,7 @@ impl App {
 
             let mut bounds: Vec<GlyphBound> = Vec::new();
             shape_segments(
+                &mut self.font_system,
                 line_buffer,
                 &segments,
                 &default_attrs,
@@ -10452,10 +10465,25 @@ impl App {
             .unwrap_or_else(|| self.internal_clipboard.clone())
     }
 
+    /// Closes the completion popup and suppresses it for the
+    /// current buffer revision. Used after paste-like inserts:
+    /// auto-opening completion at the end of pasted text puts the
+    /// popup over the lines above the caret, where clicks accept
+    /// candidates instead of placing the caret — the user is
+    /// trapped typing at the document end.
+    fn suppress_completion(&mut self) {
+        self.completion.close();
+        if !self.tabs.is_empty() {
+            let idx = self.active_idx().min(self.tabs.len() - 1);
+            self.completion_blocked_revision = Some(self.tabs[idx].editor.revision());
+        }
+    }
+
     fn paste(&mut self) {
         let text = self.clipboard_text();
         if !text.is_empty() {
             self.edit_active(|e| e.insert(&text));
+            self.suppress_completion();
         }
     }
 
@@ -12100,7 +12128,16 @@ impl ApplicationHandler<AppUserEvent> for App {
                     } else if self.python_console_open() {
                         self.insert_python_console_text(&text);
                     } else if !text.is_empty() {
+                        // Paste-sized commits (Cmd+V arrives as one
+                        // IME commit on macOS) must not auto-open
+                        // completion at the inserted end — same
+                        // trap as an explicit paste (see
+                        // `suppress_completion`).
+                        let paste_like = text.contains('\n') || text.chars().count() > 40;
                         self.edit_active(|e| e.insert(&text));
+                        if paste_like {
+                            self.suppress_completion();
+                        }
                     }
                 }
                 Ime::Enabled => {}
@@ -12556,6 +12593,68 @@ mod tests {
         let again = icon_uv_rect(&mut app.atlas, &mut app.icon_rects, "rust").expect("cached");
         assert_eq!((uv_min, uv_max), again, "second call hits the cache");
         assert_eq!(app.icon_rects.len(), 1);
+    }
+
+    #[test]
+    fn paste_does_not_open_completion_and_click_places_caret() {
+        // Regression: pasting text auto-opened the completion popup
+        // at the document-end caret; flipped above the caret it
+        // covered the lines above, so clicks accepted candidates
+        // there instead of placing the caret (typing stayed pinned
+        // to the end, spaces included).
+        let mut app = App::new(vec![], crate::UiOptions::default());
+        app.tabs.push(Tab::new(None));
+        app.size_phys = (1100, 260);
+        app.scale = 1.0;
+        app.char_width = app.probe_char_width();
+        app.clipboard = None; // deterministic internal clipboard
+        app.internal_clipboard = "alpha one\n\
+            pine two\n\
+            alpaca three\n\
+            alps four\n\
+            alpinist five\n\
+            alpaca six\n\
+            alpha seven\n\
+            alpine eight\n\
+            alp"
+        .to_string();
+        app.paste();
+        assert_eq!(
+            app.active_tab().editor.text(),
+            app.internal_clipboard,
+            "paste inserted the clipboard text"
+        );
+        assert!(
+            !app.completion.is_open(),
+            "paste must not auto-open completion (candidates={})",
+            app.completion.candidates().len()
+        );
+        let _ = app.build_frame();
+        let pid = app.focused_pane_id();
+        let infos = app.infos_for_pane(pid).expect("pane infos laid out");
+        let target = infos
+            .iter()
+            .find(|i| i.line_idx == 3)
+            .expect("line 3 laid out")
+            .clone();
+        assert!(
+            !target.glyphs.is_empty(),
+            "laid-out lines carry glyph bounds for hit-testing"
+        );
+        let (x, y) = (target.origin_x + 5.0, target.top + 2.0);
+        app.on_mouse_down(f64::from(x), f64::from(y));
+        let caret = app.active_tab().editor.primary_selection().map(|s| s.head);
+        assert!(
+            matches!(caret, Some(c) if c < 40),
+            "click on line 3 should move caret near line 3, got caret={caret:?}"
+        );
+        // Typing (incl. a space) now lands at the clicked caret.
+        app.edit_active(|e| e.insert("XY Z"));
+        let text = app.active_tab().editor.text();
+        assert!(
+            text.lines().nth(3).unwrap_or("").contains("XY Z"),
+            "typed text incl. space landed on line 3: {text:?}"
+        );
     }
 
     #[test]
