@@ -11861,7 +11861,8 @@ impl ApplicationHandler<AppUserEvent> for App {
             }
             AppUserEvent::OpenPaths(paths) => {
                 // Another `rustydit` invocation forwarding files
-                // to this (primary) window over the IPC socket.
+                // to this (primary) window over the IPC socket,
+                // or a Finder/Dock open via `application:openFiles:`.
                 self.open_paths_from_ipc(paths);
             }
         }
@@ -11874,6 +11875,10 @@ impl ApplicationHandler<AppUserEvent> for App {
             return;
         }
         self.started = true;
+        // Retry Finder-open handler registration now that the
+        // NSApplication delegate certainly exists (idempotent).
+        #[cfg(target_os = "macos")]
+        crate::macos_open::install_open_files_handler();
         let attributes = WindowAttributes::default()
             .with_title("editor")
             .with_inner_size(winit::dpi::LogicalSize::new(1100.0, 750.0));
@@ -11955,11 +11960,18 @@ impl ApplicationHandler<AppUserEvent> for App {
         }
         // Paths forwarded by another invocation while the window
         // was still starting open as tabs now (before the session
-        // latch below, so the snapshot includes them).
+        // latch below, so the snapshot includes them). Folder
+        // batches spawn a new window process, exactly like the
+        // warm path in `open_paths_from_ipc` — one semantics for
+        // folders everywhere (cold LaunchServices opens usually
+        // deliver after `started`, but this keeps both timings
+        // identical).
         if !self.pending_ipc_paths.is_empty() {
             let pending = std::mem::take(&mut self.pending_ipc_paths);
-            for path in &pending {
-                if !path.is_dir() {
+            if pending.iter().any(|p| p.is_dir()) {
+                self.spawn_window_for_paths(&pending);
+            } else {
+                for path in &pending {
                     self.open_permanent(path);
                 }
             }
@@ -12270,6 +12282,11 @@ impl ApplicationHandler<AppUserEvent> for App {
                     }
                 }
             }
+            WindowEvent::DroppedFile(path) => {
+                // Files dragged onto the window: same open path as
+                // IPC forwards (tabs; folders spawn a new window).
+                self.open_paths_from_ipc(vec![path]);
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Right && state == ElementState::Pressed {
                     let (x, y) = self.mouse_pos;
@@ -12400,6 +12417,16 @@ pub fn run_editor(
     muda::MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event| {
         let _ = proxy.send_event(AppUserEvent::Menu(event));
     })));
+    // Finder/Dock opens (`open -a Rustydit <path>`, double-click):
+    // winit does not forward kAEOpenDocuments, so register an
+    // `application:openFiles:` delegate method feeding the same
+    // OpenPaths channel as IPC forwards.
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_open::register_open_proxy(event_loop.create_proxy());
+        crate::macos_open::register_initial_paths(&app.initial_paths);
+        crate::macos_open::install_open_files_handler();
+    }
     // Only the primary window listens for forwarded invocations:
     // child windows (Cmd+N / folder launches) skip the socket so
     // `rustydit <file>` always lands in the primary window. The

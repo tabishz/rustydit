@@ -101,6 +101,40 @@ assemble() {
 	<string>public.app-category.productivity</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Rustydit text document</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.text</string>
+				<string>public.shell-script</string>
+				<string>public.source-code</string>
+				<string>public.json</string>
+				<string>public.xml</string>
+				<string>net.daringfireball.markdown</string>
+			</array>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>txt</string><string>text</string><string>md</string><string>markdown</string>
+				<string>rs</string><string>py</string><string>js</string><string>mjs</string><string>cjs</string>
+				<string>ts</string><string>tsx</string><string>jsx</string><string>json</string><string>jsonc</string>
+				<string>toml</string><string>yaml</string><string>yml</string><string>html</string><string>htm</string>
+				<string>css</string><string>scss</string><string>less</string><string>sh</string><string>bash</string>
+				<string>zsh</string><string>rb</string><string>go</string><string>c</string><string>h</string>
+				<string>cpp</string><string>cc</string><string>hpp</string><string>java</string><string>cs</string>
+				<string>php</string><string>swift</string><string>kt</string><string>scala</string><string>pl</string>
+				<string>lua</string><string>r</string><string>sql</string><string>xml</string><string>csv</string>
+				<string>log</string><string>ini</string><string>cfg</string><string>conf</string><string>lock</string>
+				<string>env</string><string>groovy</string><string>ps1</string><string>bat</string><string>cmd</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>
 EOF

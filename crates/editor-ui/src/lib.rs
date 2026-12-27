@@ -39,6 +39,8 @@ pub mod index;
 pub mod ipc;
 pub mod jsonfmt;
 pub mod keybindings;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_open;
 pub mod macros;
 pub mod material_icons;
 pub mod overlay;

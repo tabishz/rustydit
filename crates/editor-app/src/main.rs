@@ -56,8 +56,22 @@ fn main() -> ExitCode {
     let mut force_child_window = false;
     let is_child = std::env::var_os(editor_ui::CHILD_WINDOW_ENV).is_some();
     let already_spawned = std::env::var_os(editor_app::SPAWNED_ENV).is_some();
+    // LaunchServices launches (Finder double-click, Dock, `open`)
+    // run with launchd as parent and no terminal: the pending
+    // document-open event is addressed to THIS process, so the
+    // detached-spawn routing below must not run — exiting here
+    // would drop the opened file (the detached copy inherits only
+    // argv, which is empty). Such launches run the GUI in-process
+    // and receive the document via `application:openFiles:`.
+    // (Processes this shell spawned detached also end up parented
+    // to launchd, but carry SPAWNED_ENV and skip routing anyway.)
+    #[cfg(unix)]
+    let launched_by_system = unsafe { libc::getppid() } == 1;
+    #[cfg(not(unix))]
+    let launched_by_system = false;
     if !is_child
         && !already_spawned
+        && !launched_by_system
         && let Some(dir) = &data_dir
     {
         let primary_running = editor_ui::ipc::is_primary_running(dir);
